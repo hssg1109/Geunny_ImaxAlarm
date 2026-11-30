@@ -6,16 +6,11 @@ CGV 용산아이파크몰 IMAX 신규 영화/회차 오픈 알리미
 """
 
 import asyncio
-import base64
-import hashlib
-import hmac
 import json
-import math
 import os
 import platform
 import re
 import threading
-import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote
@@ -32,19 +27,19 @@ TELEGRAM_PROXY      = os.getenv("TELEGRAM_PROXY", "")
 DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "")
 CHECK_INTERVAL      = int(os.getenv("NEW_MOVIE_CHECK_INTERVAL_SECONDS", "60"))
 
-ACCESS_TOKEN = os.getenv("ACCESS_TOKEN", "")
-CGV_COOKIES  = os.getenv("CGV_COOKIES", "")
 CUST_NO      = os.getenv("CUST_NO", "")
 
-TOKEN_FILE  = Path(__file__).parent / "token.json"
 STATE_FILE  = Path(__file__).parent / "movie_state.json"
-INTERVAL_STATE_FILE = Path(__file__).parent / "interval_tune.json"
 
-CGV_API_BASE  = "https://api.cgv.co.kr"
-MOV_SCN_PATH  = "/cnm/atkt/searchMovScnInfo"
-REISSUE_PATH  = "/com/bznsCom/custKeep/reissueToken"
+CGV_API_BASE  = "https://cgv.co.kr/api/v1/booking"
+MOV_SCN_PATH  = "/searchMovScnInfo"
 
-_HMAC_SECRET = "ydqXY0ocnFLmJGHr_zNzFcpjwAsXq_8JcBNURAkRscg"
+API_HEADERS = {
+    "accept":          "application/json",
+    "accept-language": "ko-KR,ko;q=0.9",
+    "referer":         "https://cgv.co.kr/cnm/movieBook/cinema",
+}
+
 _IMPERSONATE = "chrome146"
 
 PAGES_BASE_URL = "https://hssg1109.github.io/Geunny_ImaxAlarm"  # cgv:// 리다이렉트 페이지 (GitHub Pages)
@@ -55,14 +50,10 @@ SITE_NO       = "0013"
 RTCTL_SCOP_CD = "08"
 
 WATCH_DAYS = 20  # 오늘부터 감시할 일수
-RATE_LIMIT_WAIT = 90  # 429 발생 시 대기 시간(초)
-
-# ── 적응형 인터벌 튜닝 ─────────────────────────────────────────────────────────
-MIN_CHECK_INTERVAL = 20          # 안전 하한(초)
-MAX_CHECK_INTERVAL = 180         # 안전 상한(초)
-DECREASE_STEP = 5                # 안정적일 때 줄이는 폭(초)
-SAFETY_MARGIN = 10               # 최적값 찾은 후 얹는 여유분(초)
-STABLE_ROUNDS_TO_DECREASE = 20   # 이만큼 연속 무사고면 인터벌 축소 시도
+DATE_REQUEST_GAP = 1.5  # 날짜별 조회 사이 간격(초)
+# 429면 연속 횟수별로 대기를 늘린다. 간격을 줄여 한계를 찾던 적응형 튜닝은 alarm.py에서 429를 맞고
+# 몇 시간 차단이 이어진 원인이라 제거함 (2026-11-30). alarm.py와 같은 IP 한도를 나눠 쓴다.
+RATE_LIMIT_BACKOFF = [120, 300, 600, 1200, 1800]
 
 
 class RateLimitError(Exception):
@@ -89,90 +80,6 @@ def load_state() -> dict:
 
 def save_state(state: dict) -> None:
     STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def load_interval_state() -> dict:
-    if INTERVAL_STATE_FILE.exists():
-        try:
-            return json.loads(INTERVAL_STATE_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    return {
-        "interval": CHECK_INTERVAL,
-        "last_known_good": CHECK_INTERVAL,
-        "consecutive_ok": 0,
-        "locked": False,
-    }
-
-
-def save_interval_state(state: dict) -> None:
-    INTERVAL_STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-# ── 서명 / 헤더 ──────────────────────────────────────────────────────────────
-
-def make_signature(path: str, body: str, timestamp: str) -> str:
-    message = f"{timestamp}|{path}|{body}"
-    raw = hmac.new(
-        _HMAC_SECRET.encode("utf-8"),
-        message.encode("utf-8"),
-        hashlib.sha256,
-    ).digest()
-    return base64.b64encode(raw).decode("utf-8")
-
-
-def make_headers(token: str, path: str) -> dict:
-    ts  = str(math.floor(time.time()))
-    sig = make_signature(path, "", ts)
-    headers = {
-        "accept":          "application/json",
-        "accept-language": "ko-KR,ko;q=0.9",
-        "authorization":   f"Bearer {token}",
-        "origin":          "https://cgv.co.kr",
-        "referer":         "https://cgv.co.kr/",
-        "x-timestamp":     ts,
-        "x-signature":     sig,
-    }
-    if CGV_COOKIES:
-        headers["cookie"] = CGV_COOKIES
-    return headers
-
-
-# ── 토큰 로드/갱신 ────────────────────────────────────────────────────────────
-
-def load_token() -> str:
-    if TOKEN_FILE.exists():
-        try:
-            t = json.loads(TOKEN_FILE.read_text()).get("accessToken", "")
-            if t:
-                return t
-        except Exception:
-            pass
-    return ACCESS_TOKEN
-
-
-async def reissue_token(client: AsyncSession, current_token: str) -> str:
-    print("[토큰] 갱신 시도...", flush=True)
-    payload = json.dumps({"accessToken": current_token})
-    try:
-        resp = await client.post(
-            CGV_API_BASE + REISSUE_PATH,
-            content=payload,
-            headers={
-                **make_headers(current_token, REISSUE_PATH),
-                "content-type": "application/json",
-            },
-            timeout=10,
-        )
-        body = resp.json()
-        new_token = (body.get("data") or {}).get("accessToken")
-        if new_token:
-            TOKEN_FILE.write_text(json.dumps({"accessToken": new_token}))
-            print("[토큰] 갱신 성공!", flush=True)
-            return new_token
-    except Exception as e:
-        print(f"[토큰] 갱신 실패: {e}", flush=True)
-    return current_token
 
 
 # ── 알림 채널 ────────────────────────────────────────────────────────────────
@@ -351,9 +258,7 @@ async def notify_hourly_status(current_all: dict) -> None:
 
 # ── 상영 목록 조회 ────────────────────────────────────────────────────────────
 
-async def fetch_movie_list(
-    client: AsyncSession, token: str, date: str
-) -> tuple[list | None, str]:
+async def fetch_movie_list(client: AsyncSession, date: str) -> list | None:
     params: dict = {
         "coCd":        CO_CD,
         "siteNo":      SITE_NO,
@@ -364,34 +269,22 @@ async def fetch_movie_list(
         params["custNo"] = CUST_NO
 
     resp = await client.get(
-        CGV_API_BASE + MOV_SCN_PATH,
-        params=params,
-        headers=make_headers(token, MOV_SCN_PATH),
-        timeout=15,
+        CGV_API_BASE + MOV_SCN_PATH, params=params, headers=API_HEADERS, timeout=15,
     )
-
-    if resp.status_code == 401:
-        token = await reissue_token(client, token)
-        resp = await client.get(
-            CGV_API_BASE + MOV_SCN_PATH,
-            params=params,
-            headers=make_headers(token, MOV_SCN_PATH),
-            timeout=15,
-        )
 
     if resp.status_code == 429:
         raise RateLimitError(date)
 
     if resp.status_code != 200:
         print(f"[{date}] HTTP {resp.status_code}  cf-ray={resp.headers.get('cf-ray','')}", flush=True)
-        return None, token
+        return None
 
     body = resp.json()
     if body.get("statusCode") != 0:
-        return None, token
+        return None
 
     data = body.get("data")
-    return (data if isinstance(data, list) else None), token
+    return data if isinstance(data, list) else None
 
 
 def parse_imax_sessions(sessions_flat: list) -> dict[str, dict]:
@@ -430,34 +323,22 @@ def parse_imax_sessions(sessions_flat: list) -> dict[str, dict]:
 # ── 메인 루프 ─────────────────────────────────────────────────────────────────
 
 async def main():
-    token = load_token()
-    if not token:
-        print("오류: .env에 ACCESS_TOKEN 설정 필요")
-        return
-
     # 매 실행 시 상태 초기화 (오늘 현황 알림 → 이후 신규 오픈만 감지)
     state: dict = {}
     if STATE_FILE.exists():
         STATE_FILE.unlink()
 
-    ivl = load_interval_state()
-
     print("\n" + "=" * 60)
     print("  CGV 용산아이파크몰 IMAX 신규 영화 알리미")
     print(f"  감시 범위: 오늘 ~ {WATCH_DAYS}일 후")
-    if ivl["locked"]:
-        print(f"  확인 주기: {ivl['interval']}초 (적응형 튜닝 완료, 고정됨)")
-    else:
-        print(
-            f"  확인 주기: {ivl['interval']}초 "
-            f"(적응형 튜닝 중, 연속 무사고 {ivl['consecutive_ok']}/{STABLE_ROUNDS_TO_DECREASE})"
-        )
+    print(f"  확인 주기: {CHECK_INTERVAL}초 고정 (429 시 2→5→10→20→30분 대기)")
     print("=" * 60)
     print("\n  상태 초기화 완료. 오늘자 현황 알림 후 감시 시작.\n", flush=True)
 
     async with AsyncSession(impersonate=_IMPERSONATE) as client:
         round_num = 0
         last_status_hour = None
+        rate_limit_streak = 0
         while True:
             round_num += 1
             now_dt = datetime.now()
@@ -470,42 +351,31 @@ async def main():
 
             for date in dates:
                 try:
-                    flat, token = await fetch_movie_list(client, token, date)
+                    flat = await fetch_movie_list(client, date)
                 except RateLimitError:
-                    print(f"  429 레이트 리밋 — 라운드 중단, {RATE_LIMIT_WAIT}초 대기 후 재시작", flush=True)
-                    await asyncio.sleep(RATE_LIMIT_WAIT)
                     rate_limited = True
                     break
                 if flat is None:
                     print(f"  [{date}] 조회 실패", flush=True)
-                    await asyncio.sleep(1)
-                    continue
-                sessions = parse_imax_sessions(flat)
-                current_all.update(sessions)
-                await asyncio.sleep(1.5)
+                else:
+                    current_all.update(parse_imax_sessions(flat))
+                await asyncio.sleep(DATE_REQUEST_GAP)
 
             if rate_limited:
-                if not ivl["locked"]:
-                    ivl["interval"] = min(MAX_CHECK_INTERVAL, ivl["last_known_good"] + SAFETY_MARGIN)
-                    ivl["locked"] = True
-                    ivl["consecutive_ok"] = 0
-                    save_interval_state(ivl)
-                    print(
-                        f"  [적응형 인터벌] 최적값 확정 및 고정: {ivl['interval']}초 "
-                        f"(안정 확인값 {ivl['last_known_good']}초 + 안전마진 {SAFETY_MARGIN}초)",
-                        flush=True,
+                rate_limit_streak += 1
+                wait = RATE_LIMIT_BACKOFF[min(rate_limit_streak, len(RATE_LIMIT_BACKOFF)) - 1]
+                print(f"  [429] CGV 요청 제한 (연속 {rate_limit_streak}회) — {wait // 60}분 대기", flush=True)
+                if rate_limit_streak == 1:
+                    await send_windows_alert(
+                        "⚠️ CGV 요청 제한(429) — 신규 영화 알리미",
+                        f"감시를 {wait // 60}분 멈췄다가 다시 시작합니다.",
                     )
+                await asyncio.sleep(wait)
                 continue
-
-            # 라운드 무사고 완료 — 튜닝 중이면 인터벌 축소 시도
-            if not ivl["locked"]:
-                ivl["consecutive_ok"] += 1
-                if ivl["consecutive_ok"] >= STABLE_ROUNDS_TO_DECREASE:
-                    ivl["last_known_good"] = ivl["interval"]
-                    ivl["interval"] = max(MIN_CHECK_INTERVAL, ivl["interval"] - DECREASE_STEP)
-                    ivl["consecutive_ok"] = 0
-                    print(f"  [적응형 인터벌] {STABLE_ROUNDS_TO_DECREASE}라운드 무사고 — {ivl['interval']}초로 축소 시도", flush=True)
-                save_interval_state(ivl)
+            if rate_limit_streak:
+                print("  [429] 조회 정상화 — 감시 재개", flush=True)
+                await send_windows_alert("✅ 신규 영화 알리미 재개", "요청 제한이 풀려 감시를 다시 시작했습니다.")
+                rate_limit_streak = 0
 
             print(f"  전체 IMAX 세션: {len(current_all)}개", flush=True)
 
@@ -547,8 +417,8 @@ async def main():
                 else:
                     print("  신규 오픈 없음", flush=True)
 
-            print(f"[대기] {ivl['interval']}초 후 재확인...\n", flush=True)
-            await asyncio.sleep(ivl["interval"])
+            print(f"[대기] {CHECK_INTERVAL}초 후 재확인...\n", flush=True)
+            await asyncio.sleep(CHECK_INTERVAL)
 
 
 if __name__ == "__main__":

@@ -9,84 +9,118 @@ searchMovAtktSeatPrcList, 결제 관련 전부)는 헤더/referer/쿠키/TLS 지
 보인다.
 
 그래서 감시(빠른 curl_cffi 폴링)는 그대로 두고, 실제 좌석선점~결제확정만 진짜 브라우저
-(Playwright, cgv_session.json 재사용)의 JS 컨텍스트 안에서 fetch()를 실행해서 우회한다.
-CDP로 주입한 fetch()라도 실행 자체는 진짜 브라우저 엔진이 하기 때문에, 네트워크 트래픽이
-"진짜 사이트 사용"과 구분되지 않는다. 요청 바디 구성 로직(실제 캡처로 검증됨)은 booking.py의
-헬퍼를 그대로 재사용하고, 전송 방식만 curl_cffi에서 Playwright 페이지 내 fetch()로 바꾼다.
+(Playwright)의 JS 컨텍스트 안에서 fetch()를 실행해서 우회한다. CDP로 주입한 fetch()라도
+실행 자체는 진짜 브라우저 엔진이 하기 때문에, 네트워크 트래픽이 "진짜 사이트 사용"과
+구분되지 않는다. 요청 바디 구성 로직(실제 캡처로 검증됨)은 booking.py의 헬퍼를 재사용한다.
+
+[로그인 / 토큰]
+브라우저는 전용 프로필 폴더(cgv_browser_profile/)로 띄워서 로그인 상태가 실행 간에 유지된다.
+최초 1회만 `python browser_booking.py login`으로 그 창에서 직접 로그인하면 된다.
+Bearer 토큰은 .env에 복사해두지 않고, 요청 직전마다 브라우저의 accessToken 쿠키에서 읽는다.
+로그인 직후의 accessToken은 창을 닫으면 지워지는 세션 쿠키라 30일 쿠키로 다시 저장해서
+재시작해도 유지되게 한다. 토큰 수명은 약 1시간이고 만료 후에는 재발급이 거절되므로,
+alarm.py가 10분마다 keep_alive()를 불러 유효한 동안 미리 재발급(REFRESH_URL)해 둔다.
+재발급이 안 되고 로그인이 풀리면 재로그인 알림을 띄운다.
 
 [속도]
-브라우저 기동 + 페이지 이동이 있어서 curl_cffi보다 느리다(대략 수 초~십수 초). 감시 루프
-자체는 여전히 curl_cffi라 빠르고, 이 브라우저 실행은 "명당 2연석 감지 후 실제로 잡을 때"
-한 번만 일어난다.
+브라우저는 한 번 띄워서 좌석선택 화면에 대기시켜 두고 재사용한다(예열). 감시 루프 자체는
+curl_cffi라 빠르고, 이 브라우저 실행은 "명당 2연석 감지 후 실제로 잡을 때"만 일어난다.
 """
 
+import asyncio
+import copy
 import json
 import re
-from urllib.parse import urlencode
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import unquote, urlencode
 
-from playwright.async_api import async_playwright, Page
+from playwright.async_api import async_playwright, BrowserContext, Page
 
-import booking as B
 from booking import (
-    ACCESS_TOKEN, CUST_NO, GIFTC_NOS, DRY_RUN,
+    CUST_NO, GIFTC_NOS, DRY_RUN, _IMPERSONATE,
     SITE_BASE, PRMP_PATH, PRMP_CNCL_PATH, PRC_LIST_PATH, GET_PAY_ID_PATH,
     INSERT_TEMP_PATH, UPDATE_TEMP_PATH, GIFTC_FILTER_LIST_PATH, GIFTC_RETRN_BSS_PATH, VALIDATE_GIFTC_PATH,
     CREATE_SAL_PATH, CO_CD, SITE_NO, BZPLC_NO, RTCTL_SCOP_CD, SITE_NM_SHORT,
     REFERER_SEAT_SELECT, REFERER_PAYMENT,
-    BookingError, find_seat_pair, fetch_schedule_detail, check_before_pay,
-    _load_template, _gen_paym_vrfy_no, _build_sell_product, _build_giftc_discount,
+    BookingError, find_seat_pair, fetch_schedule_detail,
+    _load_template, _build_sell_product, _build_giftc_discount,
     _fill_mov_common, _cash_receipt_cos_amt,
 )
 from curl_cffi.requests import AsyncSession
 
-SESSION_FILE = B.Path(__file__).parent / "cgv_session.json"
+PROFILE_DIR         = Path(__file__).parent / "cgv_browser_profile"
+# Playwright 내장 Chromium은 사내 PC에서 보안 프로그램이 chrome.dll을 지워 실행이 안 됐다.
+# Windows 기본 탑재 Edge를 쓰면 별도 설치가 필요 없고 실제 브라우저 지문 그대로라 더 안전하다.
+BROWSER_CHANNEL     = "msedge"
+LOGIN_URL           = "https://cgv.co.kr/mem/login"
+# 사이트 JS가 401(-1001) 때 호출하는 재발급 API와 동일 (refresh_token 쿠키로 새 accessToken 발급)
+REFRESH_URL         = "https://oidc.cgv.co.kr/common/auth/refreshtoken"
+ACCESS_TOKEN_COOKIE = "accessToken"
+# 로그인해야 200이 나오는 가벼운 조회 API (헤더 알림 수, 로그인 상태 확인용 — 토큰 없으면 401)
+AUTH_PROBE_PATH     = "/api/v1/common/bznsCom/user/searchSubHeaderCnt"
+LOGIN_WAIT_SECONDS  = 600
+TOKEN_COOKIE_DAYS   = 30
 
 # ── 예열된 브라우저 (매 시도마다 새로 띄우지 않고 재사용) ────────────────────────
 # REFERER_SEAT_SELECT("/cnm/selectVisitorCnt")는 특정 회차에 묶인 URL이 아니라
 # 좌석선점 POST의 referer로만 쓰이는 공용 페이지라, 한 번 띄워두면 어떤 세션이든
 # (기존 취소표든 신규 오픈이든) 재탐색 없이 그대로 재사용 가능하다.
 _warm_pw = None
-_warm_browser = None
-_warm_context = None
+_warm_context: BrowserContext | None = None
 _warm_page: Page | None = None
 
 
+def _on_context_close(_ctx) -> None:
+    # 사용자가 브라우저 창을 닫으면 다음 호출 때 새로 띄우도록 초기화
+    global _warm_context, _warm_page
+    _warm_context = None
+    _warm_page = None
+
+
 async def get_warm_page() -> Page:
-    """예열된 페이지가 있으면 그대로 반환, 없으면 한 번만 브라우저를 띄워 좌석선택
+    """예열된 페이지가 있으면 그대로 반환, 없으면 전용 프로필로 브라우저를 띄워 좌석선택
     화면까지 미리 가있는다. 이후 자동예매 시도는 이 페이지를 그대로 재사용해서
     브라우저 기동(수 초) 지연 없이 바로 좌석선점을 시도할 수 있다."""
-    global _warm_pw, _warm_browser, _warm_context, _warm_page
+    global _warm_pw, _warm_context, _warm_page
 
-    if _warm_page is not None:
+    if _warm_page is not None and not _warm_page.is_closed():
+        return _warm_page
+
+    if _warm_context is None:
+        if _warm_pw is None:
+            _warm_pw = await async_playwright().start()
         try:
-            if not _warm_page.is_closed():
-                return _warm_page
-        except Exception:
-            pass
+            _warm_context = await _warm_pw.chromium.launch_persistent_context(
+                str(PROFILE_DIR),
+                channel=BROWSER_CHANNEL,
+                headless=False,
+                args=["--disable-blink-features=AutomationControlled"],
+            )
+        except Exception as e:
+            raise BookingError(
+                f"예매 브라우저 실행 실패: {e} — 같은 프로필을 쓰는 다른 창"
+                f"(alarm.py / capture_booking_flow.py)이 이미 떠 있으면 닫고 다시 실행하세요."
+            )
+        _warm_context.on("close", _on_context_close)
+        await _warm_context.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
+        )
 
-    if not SESSION_FILE.exists():
-        raise BookingError(f"{SESSION_FILE.name} 없음 — capture_booking_flow.py를 먼저 실행해 로그인하세요.")
-
-    _warm_pw = await async_playwright().start()
-    _warm_browser = await _warm_pw.chromium.launch(
-        headless=False,
-        args=["--disable-blink-features=AutomationControlled"],
-    )
-    _warm_context = await _warm_browser.new_context(storage_state=str(SESSION_FILE))
-    await _warm_context.add_init_script(
-        "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
-    )
-    _warm_page = await _warm_context.new_page()
+    pages = [p for p in _warm_context.pages if not p.is_closed()]
+    _warm_page = pages[0] if pages else await _warm_context.new_page()
     await _warm_page.goto(REFERER_SEAT_SELECT, wait_until="domcontentloaded")
     print("[예열] 자동예매용 브라우저 준비 완료 — 좌석선택 화면 대기중", flush=True)
     return _warm_page
 
 
 async def close_warm_page() -> None:
-    global _warm_pw, _warm_browser, _warm_context, _warm_page
+    global _warm_pw, _warm_context, _warm_page
     try:
-        if _warm_browser:
-            await _warm_browser.close()
+        if _warm_context:
+            await _warm_context.close()
     except Exception:
         pass
     try:
@@ -94,14 +128,165 @@ async def close_warm_page() -> None:
             await _warm_pw.stop()
     except Exception:
         pass
-    _warm_pw = _warm_browser = _warm_context = _warm_page = None
+    _warm_pw = _warm_context = _warm_page = None
+
+
+# ── 로그인 / 토큰 ───────────────────────────────────────────────────────────
+
+_REFRESH_JS = """
+async ({url, token, cookieName}) => {
+    // 사이트 fetch 인터셉터가 붙이는 헤더와 동일하게 보낸다 (Authorization 없으면 401)
+    const resp = await fetch(url, {
+        method: 'POST', credentials: 'include',
+        headers: {
+            'Accept': 'application/json',
+            'Content-Type': 'application/json',
+            'Accept-Language': 'ko-KR',
+            'Authorization': 'Bearer ' + token,
+            'X-Original-User-Agent': navigator.userAgent,
+        },
+        body: JSON.stringify({ accessToken: token }),
+    });
+    let body = null;
+    try { body = await resp.json(); } catch (e) {}
+    const newToken = body && body.data && body.data.accessToken;
+    if (newToken) {
+        // 사이트 JS와 같은 방식(30일, path=/, SameSite=Lax)으로 쿠키 갱신
+        const exp = new Date(Date.now() + 30 * 864e5).toUTCString();
+        document.cookie = `${cookieName}=${newToken}; expires=${exp}; path=/; SameSite=Lax;`;
+    }
+    return { status: resp.status, statusCode: body ? body.statusCode : null, refreshed: !!newToken };
+}
+"""
+
+
+async def access_token(context: BrowserContext) -> str:
+    # 쿠키에는 URL 인코딩된 채(%2F 등)로 저장돼 있어서, 사이트 JS(getCookie)처럼 디코딩해야 유효한 토큰이 된다
+    for c in await context.cookies(SITE_BASE):
+        if c["name"] == ACCESS_TOKEN_COOKIE and c["value"]:
+            return unquote(c["value"])
+    return ""
+
+
+async def refresh_token(page: Page) -> bool | None:
+    """accessToken 재발급. True=갱신됨, False=로그인 만료(재로그인 필요), None=판단 불가(네트워크 등)."""
+    token = await access_token(page.context)
+    if not token:
+        return False
+    try:
+        r = await page.evaluate(_REFRESH_JS, {"url": REFRESH_URL, "token": token, "cookieName": ACCESS_TOKEN_COOKIE})
+    except Exception as e:
+        print(f"[토큰갱신] 오류: {e}", flush=True)
+        return None
+    if r.get("refreshed"):
+        return True
+    if r.get("status") == 401 or r.get("statusCode") in (-1001, -1002):
+        return False
+    print(f"[토큰갱신] 예상 밖 응답: HTTP {r.get('status')} statusCode={r.get('statusCode')}", flush=True)
+    return None
+
+
+async def persist_access_token(context: BrowserContext) -> None:
+    """로그인 직후 accessToken은 창을 닫으면 지워지는 세션 쿠키라, 사이트가 재발급 때 쓰는 것과
+    같은 30일 만료로 다시 저장해서 alarm.py를 재시작해도 로그인이 유지되게 한다."""
+    expires = time.time() + TOKEN_COOKIE_DAYS * 86400
+    await context.add_cookies([
+        {
+            "name": c["name"], "value": c["value"], "domain": c["domain"], "path": c["path"],
+            "expires": expires, "httpOnly": c["httpOnly"], "secure": c["secure"], "sameSite": c["sameSite"],
+        }
+        for c in await context.cookies(SITE_BASE)
+        if c["name"] == ACCESS_TOKEN_COOKIE
+    ])
+
+
+async def probe_auth(page: Page, token: str) -> dict:
+    qs = urlencode({"coCd": CO_CD})
+    return await page.evaluate(
+        _FETCH_JS, {"method": "GET", "url": f"{SITE_BASE}{AUTH_PROBE_PATH}?{qs}", "body": None, "token": token},
+    )
+
+
+async def is_logged_in(page: Page) -> bool:
+    """로그인 필요 API를 실제로 호출해서 판단. 토큰 만료(-1001)면 재발급을 시도한다."""
+    token = await access_token(page.context)
+    if not token:
+        return False
+    r = await probe_auth(page, token)
+    if r.get("status") == 200:
+        return True
+    if r.get("status") == 401:
+        return _status_code(r) == -1001 and bool(await refresh_token(page))
+    # 점검 API 자체 오류(5xx 등)로 로그인 풀림을 오판해 알림이 쏟아지지 않도록 로그인으로 간주
+    print(f"[로그인 확인] 예상 밖 응답 HTTP {r.get('status')}: {r.get('text', '')[:200]}", flush=True)
+    return True
+
+
+async def ensure_login(wait_seconds: int = LOGIN_WAIT_SECONDS) -> bool:
+    """로그인돼 있으면 바로 True. 아니면 로그인 페이지를 열어두고 사용자가 그 창에서 로그인할 때까지 기다린다."""
+    page = await get_warm_page()
+    if await is_logged_in(page):
+        print("[로그인] CGV 로그인 확인됨", flush=True)
+        return True
+
+    print(
+        f"[로그인] 자동예매 브라우저 창에서 CGV에 로그인해주세요 (최대 {wait_seconds // 60}분 대기)",
+        flush=True,
+    )
+    await page.goto(LOGIN_URL, wait_until="domcontentloaded")
+    context = page.context
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + wait_seconds
+    while loop.time() < deadline:
+        await asyncio.sleep(2)
+        if _warm_context is None:
+            print("[로그인] 브라우저 창이 닫혀서 중단", flush=True)
+            return False
+        if await access_token(context):
+            await persist_access_token(context)
+            page = await get_warm_page()
+            await page.goto(REFERER_SEAT_SELECT, wait_until="domcontentloaded")
+            print("[로그인] 로그인 확인 — 전용 프로필에 저장되어 다음 실행부터는 생략됩니다", flush=True)
+            return True
+    print("[로그인] 시간 초과 — 로그인되지 않음", flush=True)
+    return False
+
+
+async def keep_alive() -> bool:
+    """로그인 상태를 확인하고, 유효한 동안 토큰을 미리 재발급해 둔다. 반환: 로그인 상태 여부.
+
+    accessToken 수명은 약 1시간이고, 만료된 뒤에는 재발급 API가 거절하는 것으로 관찰됐다
+    (2026-11-30: 만료 후 사이트 자체 재발급 실패 → 사이트가 accessToken 쿠키 삭제).
+    유효한 토큰으로는 재발급이 성공하므로, 만료 전에 주기적으로(alarm.py 10분 간격) 갱신한다."""
+    page = await get_warm_page()
+    await page.goto(REFERER_SEAT_SELECT, wait_until="domcontentloaded")
+    token = await access_token(page.context)
+    if not token:
+        return False
+    r = await probe_auth(page, token)
+    if r.get("status") == 401:
+        return _status_code(r) == -1001 and bool(await refresh_token(page))
+    if r.get("status") != 200:
+        # 점검 API 자체 오류(5xx 등)로 로그인 풀림을 오판해 알림이 쏟아지지 않도록 로그인으로 간주
+        print(f"[로그인 확인] 예상 밖 응답 HTTP {r.get('status')}: {r.get('text', '')[:200]}", flush=True)
+        return True
+    if await refresh_token(page) is False:
+        print("[로그인 확인] 유효한 토큰인데 재발급 거절됨 — 만료 시점에 재로그인이 필요할 수 있음", flush=True)
+    await persist_access_token(page.context)
+    return True
 
 
 _FETCH_JS = """
 async ({method, url, body, token}) => {
     const opts = {
         method,
-        headers: { 'accept': 'application/json', 'content-type': 'application/json', 'authorization': 'Bearer ' + token },
+        // 사이트 fetch 인터셉터와 동일 헤더. x-original-user-agent가 없으면 회원/결제 계열 API가
+        // "인증된 사용자의 접근이 아닙니다"(422)로 거부한다.
+        headers: {
+            'accept': 'application/json', 'content-type': 'application/json',
+            'accept-language': 'ko-KR', 'authorization': 'Bearer ' + token,
+            'x-original-user-agent': navigator.userAgent,
+        },
         credentials: 'include',
     };
     if (body !== null) opts.body = JSON.stringify(body);
@@ -113,9 +298,26 @@ async ({method, url, body, token}) => {
 
 
 async def pw_fetch(page: Page, method: str, url: str, body: dict | None = None) -> dict:
-    """페이지 내부 JS fetch()를 실행해서 진짜 브라우저 트래픽으로 요청을 보낸다."""
-    result = await page.evaluate(_FETCH_JS, {"method": method, "url": url, "body": body, "token": ACCESS_TOKEN})
+    """페이지 내부 JS fetch()를 실행해서 진짜 브라우저 트래픽으로 요청을 보낸다.
+    토큰 만료(401/-1001)면 사이트와 같은 방식으로 재발급 후 한 번 재시도한다."""
+    token = await access_token(page.context)
+    if not token:
+        raise BookingError("CGV 로그인 필요 — 자동예매 브라우저 창에서 로그인해주세요")
+    args = {"method": method, "url": url, "body": body, "token": token}
+    result = await page.evaluate(_FETCH_JS, args)
+    if result.get("status") == 401 and _status_code(result) == -1001:
+        if not await refresh_token(page):
+            raise BookingError("CGV 로그인 만료 — 자동예매 브라우저 창에서 다시 로그인해주세요")
+        args["token"] = await access_token(page.context)
+        result = await page.evaluate(_FETCH_JS, args)
     return result
+
+
+def _status_code(result: dict):
+    try:
+        return json.loads(result.get("text") or "{}").get("statusCode")
+    except Exception:
+        return None
 
 
 def _check_pw_ok(result: dict, label: str) -> dict:
@@ -229,7 +431,7 @@ async def pw_insert_temp_info(
     mov_atkt_no: str, paym_no: str, paym_vrfy_no: str,
 ) -> None:
     tpl = _load_template()["insertIssSalProcTempInfo_body"]
-    cont = B.copy.deepcopy(tpl["paymInfoCont"])
+    cont = copy.deepcopy(tpl["paymInfoCont"])
     total = sum(amts)
 
     cont["saleDt"] = sched["scnYmd"]
@@ -262,7 +464,7 @@ def _build_session_mov(
     sched: dict, seats: list[dict], amts: list[int], mov_atkt_no: str, szone_exp_tm: str,
 ) -> dict:
     tpl = _load_template()["insertIssSalProcTempInfo_body"]
-    mov = B.copy.deepcopy(tpl["paymInfoCont"]["mov"])
+    mov = copy.deepcopy(tpl["paymInfoCont"]["mov"])
     total = sum(amts)
     mov["prodNo"] = sched["prodNo"]
     mov["movNo"] = sched["movNo"]
@@ -331,7 +533,7 @@ async def pw_set_session_storage(
     # 알아서 commonGetPayId + insertIssSalProcTempInfo를 호출해서 결제세션을 새로 만들기
     # 때문에, 우리가 pid를 미리 채워도 무시되고 페이지가 발급한 새 값으로 덮어써진다.
     payload = {
-        "com": {"siteNo": SITE_NO, "saleDt": B.datetime.now().strftime("%Y%m%d")},
+        "com": {"siteNo": SITE_NO, "saleDt": datetime.now().strftime("%Y%m%d")},
         "history": {"main": ["167", "", ""], "stoHotdl": ["Y"], "gftHotdl": ["Y"], "mbkTab": ["movieContent"]},
         "mov": _build_session_mov(sched, seats, amts, mov_atkt_no, szone_exp_tm),
         "movStore": _build_session_movstore(sched),
@@ -384,7 +586,7 @@ async def pw_update_temp_info(
     giftc_nos: list[str], cust_orgnl_no: str,
 ) -> int:
     tpl = _load_template()["updateIssSalProcTempInfo_body"]
-    cont = B.copy.deepcopy(tpl["paymInfoCont"])
+    cont = copy.deepcopy(tpl["paymInfoCont"])
     total = sum(amts)
 
     cash_receipt_cos_amts = [_cash_receipt_cos_amt(a) for a in amts]
@@ -431,7 +633,7 @@ async def pw_confirm_booking(
         sp["discountDatas"] = [{**discount, "payDcSeq": None}]
         sell_products.append(sp)
 
-    sal = B.copy.deepcopy(tpl["sal"])
+    sal = copy.deepcopy(tpl["sal"])
     sal["custNo"] = CUST_NO
     sal["userNo"] = CUST_NO
     sal["movAtktYmd"] = sched["scnYmd"]
@@ -439,9 +641,9 @@ async def pw_confirm_booking(
     sal["mbltNo"] = mblt_no
     sal["sellProductsList"] = sell_products
 
-    pnt = B.copy.deepcopy(tpl.get("pnt") or {})
+    pnt = copy.deepcopy(tpl.get("pnt") or {})
 
-    cashrt = B.copy.deepcopy((tpl.get("cashrtList") or [{}])[0])
+    cashrt = copy.deepcopy((tpl.get("cashrtList") or [{}])[0])
     cashrt["paymNo"] = paym_no
     cashrt["saleDt"] = sched["scnYmd"]
     cashrt["goodsCnt"] = str(len(seats))
@@ -489,7 +691,7 @@ async def pw_raise_if_blocking_modal(page: Page) -> None:
                 "  url: location.href"
                 "})"
             )
-            debug_path = B.Path(__file__).parent / "debug_sessionstorage.json"
+            debug_path = Path(__file__).parent / "debug_sessionstorage.json"
             debug_path.write_text(json.dumps(storage, ensure_ascii=False, indent=2), encoding="utf-8")
             print(f"[디버그] storage 덤프 저장(session+local+cookie+url): {debug_path}", flush=True)
         except Exception as e:
@@ -497,23 +699,50 @@ async def pw_raise_if_blocking_modal(page: Page) -> None:
         raise BookingError(f"결제 화면에 안내 모달 뜸(시간 초과 등으로 추정): {text[:200]}")
 
 
-async def pw_apply_vouchers_ui(page: Page, seat_count: int) -> None:
-    """관람권/기프트콘 섹션을 열고 체크박스를 전부 선택한 뒤 적용 버튼을 클릭한다."""
+# 체크박스 하나만 포함하는 가장 바깥 조상(=관람권 한 장의 행)의 텍스트를 읽는다
+_VOUCHER_ROW_TEXT_JS = """
+el => {
+    let n = el;
+    while (n.parentElement && n.parentElement.querySelectorAll('input[name="movGft"]').length === 1) n = n.parentElement;
+    return [el.value || '', el.id || '', n.innerText || ''].join(' ');
+}
+"""
+
+
+async def _save_debug_screenshot(page: Page, label: str) -> None:
+    debug_path = Path(__file__).parent / "debug_screenshot.png"
+    try:
+        await page.screenshot(path=str(debug_path), full_page=True)
+        print(f"[디버그] {label} 스크린샷 저장: {debug_path}", flush=True)
+    except Exception as e:
+        print(f"[디버그] 스크린샷 저장 실패: {e}", flush=True)
+
+
+async def pw_apply_vouchers_ui(page: Page, giftc_nos: list[str]) -> None:
+    """관람권/기프트콘 섹션을 열고, giftc_nos에 지정한 관람권의 체크박스만 선택한 뒤 적용 버튼을 클릭한다.
+    계정에 다른 관람권이 있어도 지정한 것만 쓰도록, 번호가 정확히 매칭되지 않으면 결제 전에 중단한다."""
     await pw_raise_if_blocking_modal(page)
     await page.get_by_text("CGV영화관람권/기프트콘", exact=True).click()
     await page.wait_for_timeout(500)
 
     checkboxes = page.locator('input[name="movGft"]')
     count = await checkboxes.count()
-    if count < seat_count:
-        debug_path = B.Path(__file__).parent / "debug_screenshot.png"
-        try:
-            await page.screenshot(path=str(debug_path), full_page=True)
-            print(f"[디버그] 관람권 체크박스 부족 스크린샷 저장: {debug_path}", flush=True)
-        except Exception as e:
-            print(f"[디버그] 스크린샷 저장 실패: {e}", flush=True)
-        raise BookingError(f"관람권 체크박스가 좌석 수보다 적음 (체크박스 {count}개, 좌석 {seat_count}개)")
-    for i in range(count):
+    row_digits = [re.sub(r"\D", "", await checkboxes.nth(i).evaluate(_VOUCHER_ROW_TEXT_JS)) for i in range(count)]
+
+    targets: list[int] = []
+    for giftc_no in giftc_nos:
+        matches = [i for i, digits in enumerate(row_digits) if giftc_no in digits]
+        if len(matches) != 1:
+            await _save_debug_screenshot(page, "관람권 매칭 실패")
+            raise BookingError(
+                f"관람권 {giftc_no[:4]}…{giftc_no[-2:]} 을(를) 결제화면 목록에서 정확히 찾지 못함 "
+                f"(일치 {len(matches)}개 / 목록 {count}장) — 계정 관람권함에 등록됐는지 확인하세요"
+            )
+        targets.append(matches[0])
+    if len(set(targets)) != len(targets):
+        raise BookingError("서로 다른 관람권 번호가 같은 체크박스에 매칭됨 — 중단")
+
+    for i in targets:
         cb = checkboxes.nth(i)
         if await cb.is_checked():
             continue
@@ -533,12 +762,7 @@ async def pw_apply_vouchers_ui(page: Page, seat_count: int) -> None:
             else:
                 raise BookingError("클릭 후 5초 내에 체크 상태로 안 바뀜")
         except Exception as e:
-            debug_path = B.Path(__file__).parent / "debug_screenshot.png"
-            try:
-                await page.screenshot(path=str(debug_path), full_page=True)
-                print(f"[디버그] 체크박스({i}) 실패 스크린샷 저장: {debug_path}", flush=True)
-            except Exception:
-                pass
+            await _save_debug_screenshot(page, f"체크박스({i}) 실패")
             raise BookingError(f"관람권 체크박스({i}) 선택 실패: {e}")
         # 체크 한 번마다 서버 검증(validateGiftcRetrn 등)이 비동기로 붙는 것으로 보여,
         # 다음 체크박스를 누르기 전에 짧게 기다려준다.
@@ -607,7 +831,7 @@ async def pw_click_confirm_payment(page: Page) -> None:
 
 
 async def auto_book(
-    token: str, date: str, scns_no: str, scn_sseq: str, mov_no: str,
+    date: str, scns_no: str, scn_sseq: str, mov_no: str,
     cfg: dict, target_pair: tuple[str, int, int] | None = None,
     row_priority: list[str] | None = None,
     center_seats: list[int] | None = None,
@@ -623,7 +847,7 @@ async def auto_book(
     seats가 이미 주어지면(alarm.py가 이번 라운드에 조회해둔 좌석 상세) searchIfSeatData를
     또 조회하지 않고 바로 그 좌석으로 좌석선점을 시도한다 — 감지~선점 사이 지연을 없앤다.
     """
-    async with AsyncSession(impersonate=B._IMPERSONATE) as client:
+    async with AsyncSession(impersonate=_IMPERSONATE) as client:
         if seats is None:
             seats = await find_seat_pair(
                 client, date, scns_no, scn_sseq, cfg, target_pair,
@@ -632,7 +856,7 @@ async def auto_book(
             if not seats:
                 print("[자동예매] 명당 조건에 맞는 2연석을 찾지 못함", flush=True)
                 return None
-        sched = await fetch_schedule_detail(client, token, date, scns_no, scn_sseq, cfg)
+        sched = await fetch_schedule_detail(client, date, scns_no, scn_sseq, {**cfg, "mov_no": mov_no})
 
     seat_label = " ".join(f"{s.get('seatRowNm')}{s.get('seatNo')}" for s in seats)
     print(f"[자동예매] (예열된 브라우저) 2연석 선점 시도: {seat_label}", flush=True)
@@ -686,7 +910,7 @@ async def auto_book(
         initial_amt = await pw_wait_payable_amount(page, expect=sum(amts))
         _mark(f"결제금액 확인 완료 ({initial_amt}원)")
         if initial_amt != sum(amts):
-            debug_path = B.Path(__file__).parent / "debug_screenshot.png"
+            debug_path = Path(__file__).parent / "debug_screenshot.png"
             try:
                 await page.screenshot(path=str(debug_path), full_page=True)
                 print(f"[디버그] 스크린샷 저장: {debug_path}", flush=True)
@@ -700,7 +924,7 @@ async def auto_book(
         # /api/v1/payment/cif/*(관람권 조회·검증)는 fetch() 주입으로는 "인증된 사용자의
         # 접근이 아닙니다"로 거부돼서(신뢰된 클릭 이벤트가 필요한 것으로 추정), 실제
         # 체크박스 클릭 → 적용 버튼 클릭으로 우회한다.
-        await pw_apply_vouchers_ui(page, len(seats))
+        await pw_apply_vouchers_ui(page, GIFTC_NOS)
         _mark("관람권 적용 완료")
 
         amount_paym_total = await pw_wait_payable_amount(page, expect=0)
@@ -717,7 +941,7 @@ async def auto_book(
         return {
             "mov_atkt_no": mov_atkt_no,
             "seat": seat_label,
-            "confirmed_at": B.datetime.now().isoformat(),
+            "confirmed_at": datetime.now().isoformat(),
             "result": result,
         }
     except Exception:
@@ -737,20 +961,30 @@ async def auto_book(
 
 
 async def main() -> None:
-    import sys
-    import asyncio
     import alarm as A
 
-    if len(sys.argv) != 5:
-        print("사용법: python browser_booking.py <YYYYMMDD> <scnsNo> <scnSseq> <movNo>")
+    args = sys.argv[1:]
+    if args == ["login"]:
+        try:
+            ok = await ensure_login()
+        finally:
+            await close_warm_page()
+        print("\n[결과] 로그인 완료" if ok else "\n[결과] 로그인 안 됨")
+        return
+
+    if len(args) != 4:
+        print("사용법: python browser_booking.py login                                   (최초 1회 로그인)")
+        print("      python browser_booking.py <YYYYMMDD> <scnsNo> <scnSseq> <movNo>   (자동예매 단독 실행)")
         sys.exit(1)
 
-    date, scns_no, scn_sseq, mov_no = sys.argv[1:5]
+    date, scns_no, scn_sseq, mov_no = args
     cfg = dict(A.DEFAULT_CONFIG)
-    token = A.load_token()
+    print(f"[설정] DRY_RUN={DRY_RUN} ({'선점 후 즉시 취소' if DRY_RUN else '관람권으로 실제 예매 확정'})", flush=True)
 
     try:
-        result = await auto_book(token, date, scns_no, scn_sseq, mov_no, cfg)
+        if not await ensure_login():
+            return
+        result = await auto_book(date, scns_no, scn_sseq, mov_no, cfg)
     except Exception as e:
         print(f"[자동예매] 오류: {e}", flush=True)
         return
@@ -765,9 +999,6 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    import asyncio
-    import sys
-
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")

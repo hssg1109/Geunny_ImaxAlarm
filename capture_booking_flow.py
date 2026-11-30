@@ -8,12 +8,12 @@ booking.py를 만들기 전에, 관람권 적용/최종 예매확정 API의 정�
 → 관람권 적용 → 결제까지 진행하는 동안 모든 XHR/fetch 요청을 가로채서 기록한다.
 
 [흐름]
-1. 최초 실행: cgv_session.json 없음 → 로그인 페이지로 이동, 사용자가 직접 로그인.
-   로그인 완료 후 Enter를 누르면 storage_state를 cgv_session.json에 저장.
-2. 이후 실행: cgv_session.json 재사용 → 로그인 생략, 바로 예매 페이지로 이동.
-3. 사용자가 브라우저에서 좌석선택 → 관람권 적용 → 결제를 직접 진행.
-4. 그동안 발생한 모든 API 요청/응답을 capture_log.json에 순서대로 저장.
-5. 사용자가 완료 후 터미널에서 Enter를 누르면 종료.
+1. browser_booking.py와 같은 전용 프로필(cgv_browser_profile/)로 브라우저를 띄운다 —
+   로그인 상태를 공유하므로, 로그인이 안 돼 있으면 그 창에서 먼저 로그인한다.
+2. 사용자가 브라우저에서 좌석선택 → 관람권 적용 → 결제를 직접 진행.
+3. 그동안 발생한 모든 API 요청/응답을 capture_log.json에 순서대로 저장.
+4. 사용자가 완료 후 터미널에서 Enter를 누르면 종료.
+(같은 프로필은 한 번에 한 창만 쓸 수 있으니 alarm.py 자동예매 브라우저는 닫고 실행할 것)
 
 [주의]
 - 실제 결제가 발생할 수 있으므로, 가급적 저렴하거나 취소 가능한 회차로 테스트할 것.
@@ -40,7 +40,8 @@ try:
 except ImportError:
     _HAS_MSVCRT = False
 
-SESSION_FILE = Path(__file__).parent / "cgv_session.json"
+from browser_booking import BROWSER_CHANNEL, PROFILE_DIR
+
 LOG_FILE     = Path(__file__).parent / "capture_log.json"
 
 START_URL = "https://cgv.co.kr/"
@@ -82,14 +83,7 @@ def main() -> None:
     seen_counter = {"total": 0}
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=False)
-
-        if SESSION_FILE.exists():
-            print(f"[세션] {SESSION_FILE.name} 재사용 — 로그인 생략")
-            context = browser.new_context(storage_state=str(SESSION_FILE))
-        else:
-            print("[세션] 저장된 세션 없음 — 로그인 페이지를 엽니다.")
-            context = browser.new_context()
+        context = p.chromium.launch_persistent_context(str(PROFILE_DIR), channel=BROWSER_CHANNEL, headless=False)
 
         def on_response(response) -> None:
             req = response.request
@@ -124,24 +118,24 @@ def main() -> None:
             print(f"[캡처] {req.method} {req.url}  (HTTP {response.status})")
 
         # 결제 흐름 중 새 탭/팝업이 열려도 놓치지 않도록 컨텍스트의 모든 새 페이지를 감시한다.
-        # (context.new_page()로 만든 첫 페이지도 이 이벤트로 잡히므로 따로 또 붙이지 않는다.)
+        # (영구 프로필은 시작할 때 이미 열린 페이지가 있어서, 그건 아래에서 직접 붙인다.)
         def attach(new_page) -> None:
             print(f"  [탭 감지] 새 탭/팝업 열림: {new_page.url}")
             new_page.on("response", on_response)
 
         context.on("page", attach)
 
-        page = context.new_page()
+        if context.pages:
+            page = context.pages[0]
+            page.on("response", on_response)
+        else:
+            page = context.new_page()  # "page" 이벤트로 attach됨
         page.goto(START_URL)
-
-        if not SESSION_FILE.exists():
-            wait_for_enter(page, "\n브라우저에서 로그인을 완료한 뒤, 이 터미널에서 Enter를 누르세요...\n")
-            context.storage_state(path=str(SESSION_FILE))
-            print(f"[세션] 저장 완료 → {SESSION_FILE.name}")
 
         wait_for_enter(
             page,
-            "\n이제 브라우저에서 직접 좌석선택 → 관람권 적용 → 결제(최종확정)까지 진행하세요.\n"
+            "\n로그인이 안 돼 있으면 먼저 브라우저에서 로그인하세요.\n"
+            "이제 브라우저에서 직접 좌석선택 → 관람권 적용 → 결제(최종확정)까지 진행하세요.\n"
             "진행하는 동안 [관찰중]/[캡처] 로그가 실시간으로 여기 찍혀야 정상입니다.\n"
             "10초 넘게 아무 로그도 안 뜨면 잘못된 창에서 진행 중일 수 있으니 확인해주세요.\n"
             "완료되면 이 터미널로 돌아와 Enter를 누르면 캡처를 종료하고 저장합니다.\n",
@@ -157,7 +151,7 @@ def main() -> None:
                 "다른 브라우저(평소 쓰던 Chrome/Edge)에서 예매를 진행하신 건 아닌지 확인해주세요."
             )
 
-        browser.close()
+        context.close()
 
 
 if __name__ == "__main__":

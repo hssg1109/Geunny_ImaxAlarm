@@ -42,8 +42,6 @@ async def main():
             print("  중단합니다.")
             return
 
-    token = A.load_token()
-
     # 이 스크립트만의 테스트 전용 cfg — config.json은 안 건드림
     cfg = dict(A.DEFAULT_CONFIG)
     cfg.update({
@@ -70,7 +68,7 @@ async def main():
     async with AsyncSession(impersonate=A._IMPERSONATE) as client:
         print(f"\n[1] {DATE} 스케줄 조회 중 (이 프로세스는 방금 시작해서 _seen_sessions가 "
               f"비어있으므로, 지금 보이는 세션은 전부 '신규'로 판정됩니다)")
-        sessions, token = await A.check_date(client, token, DATE, cfg)
+        sessions = await A.check_date(client, DATE, cfg)
 
         if not sessions:
             print(f"  {DATE}에 조건에 맞는 IMAX 세션이 없습니다. 스크립트 상단의 DATE/MOV_NO를 확인하세요.")
@@ -81,7 +79,7 @@ async def main():
 
         print(f"\n[2] process_sessions() 실행 — 실제 alarm.py 라이브 루프와 동일한 함수 호출")
         print("    (명당 조회 → 신규세션이면 우선순위 랭킹 → 자동예매 게이트 → 예열 브라우저로 선점 시도)\n")
-        await A.process_sessions(sessions, client, token, cfg)
+        await A.process_sessions(sessions, client, cfg)
 
     print("\n완료.")
 

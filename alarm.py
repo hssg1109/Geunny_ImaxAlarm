@@ -8,20 +8,14 @@ CGV IMAX 좌석 오픈 알리미
 4. 시간 선택 → 명당 조건 확인
 5. 명당 좌석이 새로 열릴 때마다 Windows 알림
 
-[인증]
-- accessToken: 브라우저 쿠키 'accessToken'
-- x-signature: HMAC-SHA256("{timestamp}|{path}|{body}", SECRET_KEY) → Base64
-
-[Cloudflare 우회]
+[조회 API]
+- cgv.co.kr/api/v1/booking/* (사이트 자체가 쓰는 프록시 경로). 토큰·쿠키·서명 없이 조회 가능.
+  예전 api.cgv.co.kr/cnm/atkt/* 는 2026-11 기준 외부 요청에 403.
 - curl_cffi Chrome TLS 핑거프린트
 """
 
 import asyncio
-import base64
-import hashlib
-import hmac
 import json
-import math
 import os
 import platform
 import re
@@ -43,36 +37,60 @@ TELEGRAM_BOT_TOKEN  = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID    = os.getenv("TELEGRAM_CHAT_ID", "")
 TELEGRAM_PROXY      = os.getenv("TELEGRAM_PROXY", "")
 DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "")
-CHECK_INTERVAL      = int(os.getenv("CHECK_INTERVAL_SECONDS", "1"))
 
 CUST_NO      = os.getenv("CUST_NO", "")
-ACCESS_TOKEN = os.getenv("ACCESS_TOKEN", "")
-CGV_COOKIES  = os.getenv("CGV_COOKIES", "")
 
-TOKEN_FILE          = Path(__file__).parent / "token.json"
 CONFIG_FILE         = Path(__file__).parent / "config.json"
-INTERVAL_STATE_FILE = Path(__file__).parent / "alarm_interval_tune.json"
+AUTO_BOOK_LOG_FILE  = Path(__file__).parent / "auto_book.log"
 
-# ── 적응형 인터벌 튜닝 (429 발생 시 원복) ─────────────────────────────────────
-RATE_LIMIT_WAIT           = 90   # 429 발생 시 대기 시간(초)
-MIN_CHECK_INTERVAL        = 0.2  # 목표 하한(초) — 실제 레이트리밋에 걸릴 때까지 이 값까지 줄여본다
-MAX_CHECK_INTERVAL        = 30   # 안전 상한(초)
-DECREASE_STEP             = 0.2  # 안정적일 때 줄이는 폭(초) — 1초 미만 구간도 세밀하게 탐색
-SAFETY_MARGIN             = 0.5  # 429 이후 확정값에 얹는 여유분(초)
-STABLE_ROUNDS_TO_DECREASE = 20   # 이만큼 연속 무사고면 인터벌 축소 시도
+# ── 요청 속도 제한 / 429 대응 ────────────────────────────────────────────────
+# 2026-11-30: 간격을 429 날 때까지 줄이던 적응형 튜닝이 초당 ~2.5건(27분)에서 429를 맞았고,
+# 90초마다 재시도하는 동안 2시간 넘게 차단이 이어졌다(재시도를 멈추자 풀림). 그래서 한계를
+# 찾지 않고 모든 조회 요청 사이에 최소 간격을 강제하고, 429면 대기를 점점 늘린다.
+REQUEST_GAP          = float(os.getenv("REQUEST_GAP_SECONDS", "1.5"))  # 조회 요청 간 최소 간격(초)
+MAX_REQUEST_GAP      = 6.0
+RATE_LIMIT_BACKOFF   = [120, 300, 600, 1200, 1800]   # 연속 429 횟수별 대기(초)
+EMPTY_DATE_RECHECK   = 10    # 회차가 하나도 없는 날짜는 이 주기(초)로만 확인 (신규 오픈 감지용)
+ROUND_PAUSE          = 0.5   # 라운드 사이 최소 휴식(요청이 없는 라운드의 공회전 방지)
+
+_request_gap = REQUEST_GAP
+_last_request_at = 0.0
 
 
 class RateLimitError(Exception):
     pass
 
-CGV_API_BASE  = "https://api.cgv.co.kr"
-MOV_SCN_PATH  = "/cnm/atkt/searchMovScnInfo"   # 날짜별 전체 상영 목록
-SCHEDULE_PATH = "/cnm/atkt/searchSchByMov"      # 영화별 상영 목록 (감시 루프용)
-SEAT_PATH     = "/cnm/atkt/searchIfSeatData"    # 좌석 상세
-REISSUE_PATH  = "/com/bznsCom/custKeep/reissueToken"
 
-_HMAC_SECRET = "ydqXY0ocnFLmJGHr_zNzFcpjwAsXq_8JcBNURAkRscg"
+async def pace_request() -> None:
+    """감시용 조회 요청 직전에 호출 — 직전 요청과 _request_gap초 이상 벌어지게 기다린다.
+    자동예매 경로(booking/browser_booking)는 속도가 중요해서 이 제한을 거치지 않는다."""
+    global _last_request_at
+    wait = _last_request_at + _request_gap - time.monotonic()
+    if wait > 0:
+        await asyncio.sleep(wait)
+    _last_request_at = time.monotonic()
+
+
+def widen_request_gap() -> float:
+    global _request_gap
+    _request_gap = min(MAX_REQUEST_GAP, round(_request_gap * 1.5, 2))
+    return _request_gap
+
+CGV_API_BASE  = "https://cgv.co.kr/api/v1/booking"
+MOV_SCN_PATH  = "/searchMovScnInfo"   # 날짜별 전체 상영 목록
+SCHEDULE_PATH = "/searchSchByMov"     # 영화별 상영 목록 (감시 루프용)
+SEAT_PATH     = "/searchIfSeatData"   # 좌석 상세
+
+API_HEADERS = {
+    "accept":          "application/json",
+    "accept-language": "ko-KR,ko;q=0.9",
+    "referer":         "https://cgv.co.kr/cnm/movieBook/cinema",
+}
+
 _IMPERSONATE = "chrome146"
+
+# 자동예매 브라우저의 로그인 유지 확인 주기(초)
+LOGIN_CHECK_INTERVAL = 600
 
 PAGES_BASE_URL = "https://hssg1109.github.io/Geunny_ImaxAlarm"  # cgv:// 리다이렉트 페이지 (GitHub Pages)
 
@@ -114,99 +132,17 @@ def save_config(cfg: dict) -> None:
     CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def load_interval_state() -> dict:
-    if INTERVAL_STATE_FILE.exists():
-        try:
-            return json.loads(INTERVAL_STATE_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    return {
-        "interval": CHECK_INTERVAL,
-        "last_known_good": CHECK_INTERVAL,
-        "consecutive_ok": 0,
-        "locked": False,
-    }
-
-
-def save_interval_state(state: dict) -> None:
-    INTERVAL_STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-# ── 서명 / 헤더 ──────────────────────────────────────────────────────────────
-
-def make_signature(path: str, body: str, timestamp: str) -> str:
-    message = f"{timestamp}|{path}|{body}"
-    raw = hmac.new(
-        _HMAC_SECRET.encode("utf-8"),
-        message.encode("utf-8"),
-        hashlib.sha256,
-    ).digest()
-    return base64.b64encode(raw).decode("utf-8")
-
-
-def current_timestamp() -> str:
-    return str(math.floor(time.time()))
-
-
-def make_headers(token: str, path: str, body: str = "") -> dict:
-    ts  = current_timestamp()
-    sig = make_signature(path, body, ts)
-    headers = {
-        "accept":          "application/json",
-        "accept-language": "ko-KR,ko;q=0.9",
-        "authorization":   f"Bearer {token}",
-        "origin":          "https://cgv.co.kr",
-        "referer":         "https://cgv.co.kr/",
-        "x-timestamp":     ts,
-        "x-signature":     sig,
-    }
-    if CGV_COOKIES:
-        headers["cookie"] = CGV_COOKIES
-    return headers
-
-
-# ── 토큰 저장/로드/갱신 ───────────────────────────────────────────────────────
-
-def save_token(token: str) -> None:
-    TOKEN_FILE.write_text(json.dumps({"accessToken": token}))
-    print("[토큰] 저장 완료", flush=True)
-
-
-def load_token() -> str:
-    if TOKEN_FILE.exists():
-        try:
-            t = json.loads(TOKEN_FILE.read_text()).get("accessToken", "")
-            if t:
-                return t
-        except Exception:
-            pass
-    return ACCESS_TOKEN
-
-
-async def reissue_token(client: AsyncSession, current_token: str) -> str:
-    print("[토큰] 갱신 시도...", flush=True)
-    payload = json.dumps({"accessToken": current_token})
+def log_auto_book(event: str, session: dict, cfg: dict, detail: str) -> None:
+    """명당 감지/자동예매 결과를 auto_book.log에 한 줄씩 남긴다 (콘솔 로그와 별도로 영구 보관)."""
+    line = (
+        f"{datetime.now():%Y-%m-%d %H:%M:%S} | {event} | {cfg.get('mov_name', '')} "
+        f"{session['date']} {session['time']} {session.get('hall', '')} | {detail}\n"
+    )
     try:
-        resp = await client.post(
-            CGV_API_BASE + REISSUE_PATH,
-            content=payload,
-            headers={
-                **make_headers(current_token, REISSUE_PATH, payload),
-                "content-type": "application/json",
-            },
-            timeout=10,
-        )
-        body = resp.json()
-        new_token = (body.get("data") or {}).get("accessToken")
-        if new_token:
-            print("[토큰] 갱신 성공!", flush=True)
-            save_token(new_token)
-            return new_token
-        print(f"[토큰] 갱신 실패: {body.get('statusMessage')}", flush=True)
-    except Exception as e:
-        print(f"[토큰] 갱신 오류: {e}", flush=True)
-    print("[토큰] .env의 ACCESS_TOKEN을 새로 복사해주세요.", flush=True)
-    return current_token
+        with AUTO_BOOK_LOG_FILE.open("a", encoding="utf-8") as f:
+            f.write(line)
+    except OSError as e:
+        print(f"[로그] auto_book.log 기록 실패: {e}", flush=True)
 
 
 # ── 알림 채널 ────────────────────────────────────────────────────────────────
@@ -301,9 +237,7 @@ async def notify(
 
 # ── searchMovScnInfo: 날짜별 전체 상영 목록 ──────────────────────────────────
 
-async def fetch_movie_list(
-    client: AsyncSession, token: str, date: str, cfg: dict
-) -> tuple[list | None, str]:
+async def fetch_movie_list(client: AsyncSession, date: str, cfg: dict) -> list | None:
     params: dict = {
         "coCd":        cfg.get("co_cd", "A420"),
         "siteNo":      cfg.get("site_no", "0013"),
@@ -313,34 +247,25 @@ async def fetch_movie_list(
     if CUST_NO:
         params["custNo"] = CUST_NO
 
+    await pace_request()
     resp = await client.get(
-        CGV_API_BASE + MOV_SCN_PATH,
-        params=params,
-        headers=make_headers(token, MOV_SCN_PATH),
-        timeout=15,
+        CGV_API_BASE + MOV_SCN_PATH, params=params, headers=API_HEADERS, timeout=15,
     )
 
-    if resp.status_code == 401:
-        token = await reissue_token(client, token)
-        resp = await client.get(
-            CGV_API_BASE + MOV_SCN_PATH,
-            params=params,
-            headers=make_headers(token, MOV_SCN_PATH),
-            timeout=15,
-        )
-
+    if resp.status_code == 429:
+        raise RateLimitError(date)
     if resp.status_code != 200:
         cf = resp.headers.get("cf-ray", "")
         print(f"[상영목록] HTTP {resp.status_code}  cf-ray={cf}", flush=True)
-        return None, token
+        return None
 
     body = resp.json()
     if body.get("statusCode") != 0:
         print(f"[상영목록] API 오류: {body.get('statusMessage', '')}", flush=True)
-        return None, token
+        return None
 
     data = body.get("data")
-    return (data if isinstance(data, list) else None), token
+    return data if isinstance(data, list) else None
 
 
 def _is_imax_hall(hall: str) -> bool:
@@ -399,9 +324,7 @@ def _input(prompt: str, default: str = "") -> str:
     return input(f"{prompt}: ").strip()
 
 
-async def interactive_setup(
-    client: AsyncSession, token: str, cfg: dict
-) -> tuple[dict, str]:
+async def interactive_setup(client: AsyncSession, cfg: dict) -> dict:
     print("\n" + "=" * 60)
     print("  CGV IMAX 좌석 오픈 알리미")
     print("=" * 60)
@@ -425,7 +348,7 @@ async def interactive_setup(
         use_saved = input("\n  이 설정 그대로 시작할까요? (Y/n): ").strip().lower()
         if use_saved in ("", "y", "yes"):
             print("  저장된 설정으로 시작합니다.")
-            return cfg, token
+            return cfg
 
     # ── Step 1: 감시 날짜 ────────────────────────────────────────
     print("\n[ 1 ] 날짜 입력")
@@ -447,7 +370,7 @@ async def interactive_setup(
     imax_movies: list = []
     for d in dates:
         print(f"\n  [{d}] 상영 목록 조회 중...", flush=True)
-        flat, token = await fetch_movie_list(client, token, d, cfg)
+        flat = await fetch_movie_list(client, d, cfg)
         if flat is None:
             print(f"  [{d}] 조회 실패")
             continue
@@ -523,7 +446,7 @@ async def interactive_setup(
             flat = sessions_flat
         else:
             print(f"\n  [{date}] 상영 목록 조회 중...", flush=True)
-            flat, token = await fetch_movie_list(client, token, date, cfg)
+            flat = await fetch_movie_list(client, date, cfg)
             if flat is None:
                 print(f"  [{date}] 조회 실패 — 전체 시간 감시")
                 watch_times[date] = []
@@ -586,7 +509,7 @@ async def interactive_setup(
 
     save_config(cfg)
     print("\n  설정 저장 완료 (config.json)")
-    return cfg, token
+    return cfg
 
 
 # ── 스케줄 파싱 (searchSchByMov 응답용) ──────────────────────────────────────
@@ -680,10 +603,8 @@ def _is_prime(row: str, seat_no_str: str, cfg: dict) -> bool:
 
 
 async def fetch_prime_seats(
-    client: AsyncSession, token: str,
-    date: str, scns_no: str, scn_sseq: str,
-    cfg: dict,
-) -> set | None:
+    client: AsyncSession, date: str, scns_no: str, scn_sseq: str, cfg: dict,
+) -> dict | None:
     params = {
         "coCd":       cfg.get("co_cd", "A420"),
         "siteNo":     cfg.get("site_no", "0013"),
@@ -696,11 +617,9 @@ async def fetch_prime_seats(
     if CUST_NO:
         params["custNo"] = CUST_NO
     try:
+        await pace_request()
         resp = await client.get(
-            CGV_API_BASE + SEAT_PATH,
-            params=params,
-            headers=make_headers(token, SEAT_PATH),
-            timeout=15,
+            CGV_API_BASE + SEAT_PATH, params=params, headers=API_HEADERS, timeout=15,
         )
         if resp.status_code == 429:
             raise RateLimitError(date)
@@ -738,9 +657,7 @@ async def fetch_prime_seats(
 
 
 async def fetch_seat_summary(
-    client: AsyncSession, token: str,
-    date: str, scns_no: str, scn_sseq: str,
-    cfg: dict,
+    client: AsyncSession, date: str, scns_no: str, scn_sseq: str, cfg: dict,
 ) -> dict | None:
     """정시 상태체크용: 전체 잔여석 + 명당 잔여석 요약"""
     params = {
@@ -755,12 +672,12 @@ async def fetch_seat_summary(
     if CUST_NO:
         params["custNo"] = CUST_NO
     try:
+        await pace_request()
         resp = await client.get(
-            CGV_API_BASE + SEAT_PATH,
-            params=params,
-            headers=make_headers(token, SEAT_PATH),
-            timeout=15,
+            CGV_API_BASE + SEAT_PATH, params=params, headers=API_HEADERS, timeout=15,
         )
+        if resp.status_code == 429:
+            raise RateLimitError(date)
         if resp.status_code != 200:
             return None
         body = resp.json()
@@ -780,6 +697,8 @@ async def fetch_seat_summary(
             "available": len(available),
             "prime_available": len(prime_available),
         }
+    except RateLimitError:
+        raise
     except Exception as e:
         print(f"[좌석요약] 조회 실패: {e}", flush=True)
         return None
@@ -845,9 +764,7 @@ def rank_seat_pairs(
     return sorted(pairs, key=lambda p: (row_rank(p[0]), col_dist(p[1], p[2]), p[1]))
 
 
-async def process_sessions(
-    sessions: list, client: AsyncSession, token: str, cfg: dict
-) -> None:
+async def process_sessions(sessions: list, client: AsyncSession, cfg: dict) -> None:
     prime_rows = sorted(cfg.get("prime_rows") or [])
     seat_min   = cfg.get("prime_seat_min", 17)
     seat_max   = cfg.get("prime_seat_max", 28)
@@ -858,11 +775,8 @@ async def process_sessions(
             continue
 
         current = await fetch_prime_seats(
-            client, token,
-            s["date"], s["scns_no"], str(s["session_id"]),
-            cfg,
+            client, s["date"], s["scns_no"], str(s["session_id"]), cfg,
         )
-        await asyncio.sleep(0.15)
 
         if current is None:
             continue
@@ -942,16 +856,25 @@ async def process_sessions(
             f"→ {'시도함' if (auto_book_on and armed) else '시도 안 함(알림만)'}",
             flush=True,
         )
+        gate = "시도" if (auto_book_on and armed) else ("꺼짐" if not auto_book_on else "이미 1회 성공해서 비활성")
+        log_auto_book(
+            "명당감지", s, cfg,
+            f"{'신규회차 ' if is_new_session else ''}2연석 {len(pairs)}쌍, 대상 {_format_pairs([target_pair])} | 자동예매 {gate}",
+        )
+        outcome = ""
         if auto_book_on and armed:
             # 방금 이 라운드에서 이미 받아온 좌석 상세(current)를 그대로 넘겨서, 브라우저 쪽에서
             # searchIfSeatData를 또 조회하는 왕복을 없앤다 — 감지~좌석선점 사이 인터벌 최소화.
             row, a, b = target_pair
             target_seats = [current.get((row, a)), current.get((row, b))]
-            booked = await try_auto_book(
-                client, token, s, cfg, target_pair,
+            booked, outcome = await try_auto_book(
+                s, cfg, target_pair,
                 row_priority=row_priority, center_seats=center_seats,
                 seats=target_seats if all(target_seats) else None,
             )
+            if not booked:
+                toast_body += f"\n⚠️ 자동예매: {outcome[:80]}"
+                msg += f"\n\n⚠️ 자동예매: {outcome}"
 
         if booked:
             msg = (
@@ -970,18 +893,18 @@ async def process_sessions(
 
 
 async def try_auto_book(
-    client: AsyncSession, token: str, session: dict, cfg: dict,
+    session: dict, cfg: dict,
     pair: tuple[str, int, int],
     row_priority: list[str] | None = None,
     center_seats: list[int] | None = None,
     seats: list[dict] | None = None,
-) -> dict | None:
+) -> tuple[dict | None, str]:
     """
-    2연석 감지 시 browser_booking.py(Playwright)로 자동예매 시도.
+    2연석 감지 시 browser_booking.py(Playwright)로 자동예매 시도. 반환: (예매결과 또는 None, 결과 설명).
+    결과는 auto_book.log에도 남긴다.
     좌석선점/결제 POST가 curl_cffi에서는 401로 막혀서(Cloudflare가 쓰기성 요청만 엄격히
-    봇 탐지하는 것으로 보임, 원본 test_seat_hold.py도 동일 증상), 실제 예매 실행은
-    Playwright(cgv_session.json 재사용)로 진행한다. 감시 루프 자체는 여전히 curl_cffi라 빠름.
-    성공하면 config.json에 armed=False 저장.
+    봇 탐지하는 것으로 보임), 실제 예매 실행은 로그인된 Playwright 전용 프로필 브라우저로
+    진행한다. 감시 루프 자체는 여전히 curl_cffi라 빠름. 성공하면 config.json에 armed=False 저장.
 
     row_priority/center_seats가 주어지면(신규 회차 케이스) pair가 이미 사라졌을 때
     find_seat_pair()의 대체 탐색이 이 우선순위를 따라 다음 후보로 넘어간다.
@@ -990,28 +913,42 @@ async def try_auto_book(
     브라우저는 예열된 걸 재사용하고 매번 새로 띄우지 않는다.
     """
     import browser_booking
+    from booking import DRY_RUN
 
+    started = time.monotonic()
     try:
         result = await browser_booking.auto_book(
-            token, session["date"], session["scns_no"], str(session["session_id"]),
+            session["date"], session["scns_no"], str(session["session_id"]),
             cfg.get("mov_no", ""), cfg, pair,
             row_priority=row_priority, center_seats=center_seats, seats=seats,
         )
     except Exception as e:
-        print(f"  [자동예매] 오류: {e}", flush=True)
-        return None
+        outcome = f"실패 — {type(e).__name__}: {e}"
+        print(f"  [자동예매] {outcome}", flush=True)
+        log_auto_book("예매실패", session, cfg, f"{outcome} ({time.monotonic() - started:.1f}초)")
+        return None, outcome
 
+    elapsed = f"{time.monotonic() - started:.1f}초"
     if result:
         cfg["auto_book_armed"] = False
         save_config(cfg)
-    return result
+        log_auto_book(
+            "예매성공", session, cfg,
+            f"좌석 {result['seat']} | 예매번호 {result['mov_atkt_no']} | {elapsed} | 이후 자동예매 비활성",
+        )
+        return result, "성공"
+    if DRY_RUN:
+        outcome = "DRY_RUN — 좌석 선점 후 즉시 취소(실제 예매 안 함)"
+        log_auto_book("DRY_RUN", session, cfg, f"{outcome} | {elapsed}")
+    else:
+        outcome = "포기 — 그 사이 2연석이 사라짐"
+        log_auto_book("예매포기", session, cfg, f"{outcome} | {elapsed}")
+    return None, outcome
 
 
 # ── searchSchByMov: 감시 루프용 스케줄 조회 ──────────────────────────────────
 
-async def fetch_schedule(
-    client: AsyncSession, token: str, date: str, cfg: dict
-):
+async def fetch_schedule(client: AsyncSession, date: str, cfg: dict):
     params: dict = {
         "coCd":        cfg.get("co_cd", "A420"),
         "siteNo":      cfg.get("site_no", "0013"),
@@ -1022,29 +959,16 @@ async def fetch_schedule(
     if CUST_NO:
         params["custNo"] = CUST_NO
     return await client.get(
-        CGV_API_BASE + SCHEDULE_PATH,
-        params=params,
-        headers=make_headers(token, SCHEDULE_PATH),
-        timeout=15,
+        CGV_API_BASE + SCHEDULE_PATH, params=params, headers=API_HEADERS, timeout=15,
     )
 
 
-async def check_date(
-    client: AsyncSession, token: str, date: str, cfg: dict
-) -> tuple[list, str]:
-    resp = await fetch_schedule(client, token, date, cfg)
+async def check_date(client: AsyncSession, date: str, cfg: dict) -> list:
+    await pace_request()
+    resp = await fetch_schedule(client, date, cfg)
 
     if resp.status_code == 429:
         raise RateLimitError(date)
-
-    if resp.status_code == 401:
-        try:
-            body = resp.json()
-            if body.get("statusCode") in (-1001, "-1001"):
-                token = await reissue_token(client, token)
-                resp  = await fetch_schedule(client, token, date, cfg)
-        except Exception:
-            pass
 
     if resp.status_code != 200:
         cf_ray = resp.headers.get("cf-ray", "")
@@ -1054,37 +978,36 @@ async def check_date(
             print(f"[{date}] 응답: {resp.text[:300]}", flush=True)
         except Exception:
             pass
-        return [], token
+        return []
 
     body = resp.json()
     if body.get("statusCode") != 0:
         print(f"[{date}] API 오류: {body.get('statusMessage', '')}", flush=True)
-        return [], token
+        return []
 
     data = body.get("data") or []
     if not isinstance(data, list):
-        return [], token
+        return []
 
     sessions = parse_schedule(data, date, cfg)
     print(f"[{date}] IMAX 세션 {len(sessions)}개", flush=True)
-    return sessions, token
+    return sessions
 
 
 # ── 정시 상태체크 (07:00~24:00, 1시간마다) ────────────────────────────────────
 
-async def send_hourly_status(client: AsyncSession, token: str, cfg: dict) -> str:
+async def send_hourly_status(client: AsyncSession, cfg: dict) -> None:
     mov_name = cfg.get("mov_name", "")
     lines = []
 
     for date in cfg["watch_dates"]:
-        sessions, token = await check_date(client, token, date, cfg)
+        sessions = await check_date(client, date, cfg)
         for s in sessions:
             if not s.get("scns_no"):
                 continue
             summary = await fetch_seat_summary(
-                client, token, s["date"], s["scns_no"], str(s["session_id"]), cfg
+                client, s["date"], s["scns_no"], str(s["session_id"]), cfg
             )
-            await asyncio.sleep(0.5)
             if summary is None:
                 lines.append(f"  {s['date']} {s['time']} — 조회 실패")
                 continue
@@ -1099,41 +1022,79 @@ async def send_hourly_status(client: AsyncSession, token: str, cfg: dict) -> str
 
     msg = f"📊 <b>[정시 상태체크 {now_str}]</b>\n🎬 {mov_name}\n{body}"
     # await send_discord(msg)   # 사내망 차단 - 비활성화
-    return token
 
 
 # ── 메인 ─────────────────────────────────────────────────────────────────────
 
-async def main():
-    token = load_token()
-    if not token:
-        print("오류: .env에 ACCESS_TOKEN 설정 필요")
-        sys.exit(1)
+async def wait_out_rate_limit(streak: int) -> None:
+    """429를 맞으면 연속 횟수에 따라 대기를 늘리고 요청 간격도 넓힌다. 첫 회에만 알림."""
+    wait = RATE_LIMIT_BACKOFF[min(streak, len(RATE_LIMIT_BACKOFF)) - 1]
+    gap = widen_request_gap()
+    print(f"  [429] CGV 요청 제한 (연속 {streak}회) — {wait // 60}분 대기, 이후 요청 간격 {gap}초", flush=True)
+    if streak == 1:
+        await notify(
+            f"⚠️ CGV 요청 제한(429) — 감시를 {wait // 60}분 멈췄다가 재개합니다 (요청 간격 {gap}초로 완화)",
+            toast_title="⚠️ CGV 요청 제한(429)",
+            toast_body=f"감시를 {wait // 60}분 멈췄다가 다시 시작합니다.\n그동안 명당 알림/자동예매가 동작하지 않습니다.",
+        )
+    await asyncio.sleep(wait)
 
+
+async def check_booking_login(alerted: bool) -> bool:
+    """예매 브라우저 로그인 상태를 확인하고, 풀렸으면 한 번만 알림. 반환: 다음 호출에 넘길 alerted 값."""
+    import browser_booking
+
+    try:
+        logged_in = await browser_booking.keep_alive()
+    except Exception as e:
+        print(f"[로그인 확인] 오류: {e}", flush=True)
+        return alerted
+
+    if logged_in:
+        print(f"[로그인 확인] {datetime.now():%H:%M} 로그인 유지 중 (토큰 미리 갱신)", flush=True)
+        if alerted:
+            print("[로그인 확인] 다시 로그인됨 — 자동예매 재개", flush=True)
+        return False
+    if not alerted:
+        print("[로그인 확인] CGV 로그인 풀림 — 재로그인 필요", flush=True)
+        await notify(
+            "⚠️ CGV 로그인이 풀렸습니다. 자동예매 브라우저 창에서 다시 로그인해주세요.",
+            toast_title="⚠️ CGV 재로그인 필요",
+            toast_body="자동예매 브라우저 창에서 다시 로그인해주세요.\n그동안은 명당 알림만 보냅니다.",
+        )
+    return True
+
+
+async def main():
     cfg = load_config()
 
     async with AsyncSession(impersonate=_IMPERSONATE) as client:
-        cfg, token = await interactive_setup(client, token, cfg)
+        cfg = await interactive_setup(client, cfg)
 
         # 신규 세션 감지 기준선 기록 — 지금 이미 존재하는 회차들을 "신규"로
         # 오탐하지 않도록, 감시 루프 시작 전에 한 번 조회해서 _seen_sessions를 채운다.
         print("\n  [초기화] 기존 회차 기준선 기록 중...", flush=True)
         for d in cfg["watch_dates"]:
-            try:
-                _, token = await check_date(client, token, d, cfg)
-            except RateLimitError:
-                print(f"  [초기화] [{d}] 429 레이트 리밋 — {RATE_LIMIT_WAIT}초 대기 후 계속", flush=True)
-                await asyncio.sleep(RATE_LIMIT_WAIT)
-            except Exception as e:
-                print(f"  [초기화] [{d}] 조회 실패: {e}", flush=True)
-            await asyncio.sleep(0.3)
+            # 기준선이 빠진 날짜는 이미 있던 회차까지 '신규'로 오판하므로, 429면 기다렸다가 같은 날짜를 다시 조회
+            streak = 0
+            while True:
+                try:
+                    await check_date(client, d, cfg)
+                    break
+                except RateLimitError:
+                    streak += 1
+                    await wait_out_rate_limit(streak)
+                except Exception as e:
+                    print(f"  [초기화] [{d}] 조회 실패: {e}", flush=True)
+                    break
         print("  [초기화] 완료 — 이제부터 새로 뜨는 회차만 신규로 판정합니다.", flush=True)
 
         if cfg.get("auto_book"):
-            print("  [예열] 자동예매용 브라우저 미리 띄우는 중...", flush=True)
+            print("  [예열] 자동예매용 브라우저 띄우고 로그인 확인 중...", flush=True)
             try:
                 import browser_booking
-                await browser_booking.get_warm_page()
+                if not await browser_booking.ensure_login():
+                    print("  [예열] 로그인 안 됨 — 로그인 전까지는 명당 알림만 보냅니다.", flush=True)
             except Exception as e:
                 print(f"  [예열] 실패({e}) — 예매 시도 시점에 새로 띄웁니다.", flush=True)
 
@@ -1154,14 +1115,7 @@ async def main():
                 else:
                     print(f"    ↳ 신규 회차: {new_rule.get('start')}~{new_rule.get('end')} 범위 감시")
         print(f"  명당 조건: {rows_disp}열  {cfg['prime_seat_min']}~{cfg['prime_seat_max']}번")
-        ivl = load_interval_state()
-        if ivl["locked"]:
-            print(f"  확인 주기: {ivl['interval']}초 (429 이후 안전값 고정)")
-        else:
-            print(
-                f"  확인 주기: {ivl['interval']}초 "
-                f"(적응형 튜닝 중, 연속 무사고 {ivl['consecutive_ok']}/{STABLE_ROUNDS_TO_DECREASE})"
-            )
+        print(f"  요청 간격: {REQUEST_GAP}초 이상 (분당 최대 {int(60 / REQUEST_GAP)}건, 429 시 2→5→10→20→30분 대기)")
         if platform.system() == "Windows":
             try:
                 import win11toast  # noqa: F401
@@ -1183,60 +1137,66 @@ async def main():
 
         round_num = 0
         last_status_hour = None
+        last_login_check = time.monotonic()
+        login_alerted = False
+        rate_limit_streak = 0
+        empty_checked_at: dict[str, float] = {}
         while True:
             round_num += 1
             now_dt = datetime.now()
             now = now_dt.strftime("%Y-%m-%d %H:%M:%S")
             print(f"\n[{now}] 라운드 {round_num}", flush=True)
 
-            rate_limited = False
-            for date in cfg["watch_dates"]:
-                try:
-                    sessions, token = await check_date(client, token, date, cfg)
-                    if sessions:
-                        await process_sessions(sessions, client, token, cfg)
-                    else:
-                        print(f"  [{date}] 해당 세션 없음", flush=True)
-                except RateLimitError:
-                    print(f"  [{date}] 429 레이트 리밋 — 라운드 중단, {RATE_LIMIT_WAIT}초 대기 후 재시작", flush=True)
-                    await asyncio.sleep(RATE_LIMIT_WAIT)
-                    rate_limited = True
-                    break
-                except Exception as e:
-                    print(f"  [{date}] 오류: {e}", flush=True)
-                await asyncio.sleep(0.3)
+            if (
+                cfg.get("auto_book") and cfg.get("auto_book_armed", True)
+                and time.monotonic() - last_login_check >= LOGIN_CHECK_INTERVAL
+            ):
+                last_login_check = time.monotonic()
+                login_alerted = await check_booking_login(login_alerted)
 
-            if rate_limited:
-                if not ivl["locked"]:
-                    ivl["interval"] = round(min(MAX_CHECK_INTERVAL, ivl["last_known_good"] + SAFETY_MARGIN), 2)
-                    ivl["locked"] = True
-                    ivl["consecutive_ok"] = 0
-                    save_interval_state(ivl)
-                    print(
-                        f"  [적응형 인터벌] 안전값으로 원복 및 고정: {ivl['interval']}초 "
-                        f"(마지막 안정값 {ivl['last_known_good']}초 + 안전마진 {SAFETY_MARGIN}초)",
-                        flush=True,
-                    )
+            try:
+                for date in cfg["watch_dates"]:
+                    # 회차가 없는 날짜(아직 미오픈 등)는 EMPTY_DATE_RECHECK마다만 확인하고,
+                    # 요청 여유분은 실제 회차의 좌석 확인에 쓴다
+                    checked = empty_checked_at.get(date)
+                    if checked is not None and time.monotonic() - checked < EMPTY_DATE_RECHECK:
+                        continue
+                    try:
+                        sessions = await check_date(client, date, cfg)
+                        if sessions:
+                            empty_checked_at.pop(date, None)
+                            await process_sessions(sessions, client, cfg)
+                        else:
+                            empty_checked_at[date] = time.monotonic()
+                            print(f"  [{date}] 해당 세션 없음", flush=True)
+                    except RateLimitError:
+                        raise
+                    except Exception as e:
+                        print(f"  [{date}] 오류: {e}", flush=True)
+
+                if 7 <= now_dt.hour <= 23 and now_dt.hour != last_status_hour:
+                    try:
+                        await send_hourly_status(client, cfg)
+                    except RateLimitError:
+                        raise
+                    except Exception as e:
+                        print(f"[정시 상태체크] 오류: {e}", flush=True)
+                    last_status_hour = now_dt.hour
+            except RateLimitError:
+                rate_limit_streak += 1
+                await wait_out_rate_limit(rate_limit_streak)
                 continue
 
-            if not ivl["locked"]:
-                ivl["consecutive_ok"] += 1
-                if ivl["consecutive_ok"] >= STABLE_ROUNDS_TO_DECREASE:
-                    ivl["last_known_good"] = ivl["interval"]
-                    ivl["interval"] = round(max(MIN_CHECK_INTERVAL, ivl["interval"] - DECREASE_STEP), 2)
-                    ivl["consecutive_ok"] = 0
-                    print(f"  [적응형 인터벌] {STABLE_ROUNDS_TO_DECREASE}라운드 무사고 — {ivl['interval']}초로 축소 시도", flush=True)
-                save_interval_state(ivl)
+            if rate_limit_streak:
+                print(f"  [429] 조회 정상화 — 감시 재개 (요청 간격 {_request_gap}초)", flush=True)
+                await notify(
+                    f"✅ CGV 조회 정상화 — 감시 재개 (요청 간격 {_request_gap}초)",
+                    toast_title="✅ CGV 감시 재개",
+                    toast_body=f"요청 제한이 풀려 감시를 다시 시작했습니다.\n요청 간격 {_request_gap}초",
+                )
+                rate_limit_streak = 0
 
-            if 7 <= now_dt.hour <= 23 and now_dt.hour != last_status_hour:
-                try:
-                    token = await send_hourly_status(client, token, cfg)
-                except Exception as e:
-                    print(f"[정시 상태체크] 오류: {e}", flush=True)
-                last_status_hour = now_dt.hour
-
-            print(f"[대기] {ivl['interval']}초 후 재확인...", flush=True)
-            await asyncio.sleep(ivl["interval"])
+            await asyncio.sleep(ROUND_PAUSE)
 
 
 if __name__ == "__main__":

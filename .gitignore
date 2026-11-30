@@ -1,8 +1,10 @@
 .env
+cgv_browser_profile/
 cgv_session.json
 capture_log.json
 payment_template.json
 debug_*
+auto_book.log
 config.json
 token.json
 movie_state.json
