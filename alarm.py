@@ -892,6 +892,23 @@ async def process_sessions(sessions: list, client: AsyncSession, cfg: dict) -> N
         print(f"  → 명당 알림: {s['date']} {s['time']}", flush=True)
 
 
+def auto_book_status(cfg: dict) -> str:
+    """시작 화면에 표시할 자동예매 상태. 꺼져 있으면 이유와 켜는 방법을 함께 알려준다."""
+    if not cfg.get("auto_book"):
+        return "❌ 꺼짐 — 알림만 보냄 (config.json의 auto_book이 false)"
+    if not cfg.get("auto_book_armed", True):
+        return (
+            "❌ 꺼짐 — 알림만 보냄 (이전 예매 성공으로 비활성됨. "
+            "알람을 끄고 config.json의 auto_book_armed를 true로 바꾼 뒤 다시 실행)"
+        )
+    from booking import DRY_RUN, GIFTC_NOS
+    if DRY_RUN:
+        return "⚠️ 테스트 모드 — 좌석 선점 후 바로 취소 (.env의 DRY_RUN이 false가 아님)"
+    if len(GIFTC_NOS) != 2:
+        return f"⚠️ 켜짐, 하지만 예매 불가 — .env의 GIFTC_NOS에 관람권 2장 필요 (현재 {len(GIFTC_NOS)}장)"
+    return "✅ 켜짐 — 명당 2연석 감지 시 관람권 2장으로 실제 예매 (1회 성공 후 꺼짐)"
+
+
 async def try_auto_book(
     session: dict, cfg: dict,
     pair: tuple[str, int, int],
@@ -1115,6 +1132,7 @@ async def main():
                 else:
                     print(f"    ↳ 신규 회차: {new_rule.get('start')}~{new_rule.get('end')} 범위 감시")
         print(f"  명당 조건: {rows_disp}열  {cfg['prime_seat_min']}~{cfg['prime_seat_max']}번")
+        print(f"  자동예매: {auto_book_status(cfg)}")
         print(f"  요청 간격: {REQUEST_GAP}초 이상 (분당 최대 {int(60 / REQUEST_GAP)}건, 429 시 2→5→10→20→30분 대기)")
         if platform.system() == "Windows":
             try:
