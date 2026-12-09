@@ -63,6 +63,7 @@ ACCESS_TOKEN_COOKIE = "accessToken"
 AUTH_PROBE_PATH     = "/api/v1/common/bznsCom/user/searchSubHeaderCnt"
 LOGIN_WAIT_SECONDS  = 600
 TOKEN_COOKIE_DAYS   = 30
+VOUCHER_LIST_WAIT   = 5.0   # 결제화면 관람권 목록이 다 그려질 때까지 기다리는 최대 시간(초)
 
 # ── 예열된 브라우저 (매 시도마다 새로 띄우지 않고 재사용) ────────────────────────
 # REFERER_SEAT_SELECT("/cnm/selectVisitorCnt")는 특정 회차에 묶인 URL이 아니라
@@ -726,17 +727,38 @@ async def pw_apply_vouchers_ui(page: Page, giftc_nos: list[str]) -> None:
     await page.wait_for_timeout(500)
 
     checkboxes = page.locator('input[name="movGft"]')
-    count = await checkboxes.count()
-    row_digits = [re.sub(r"\D", "", await checkboxes.nth(i).evaluate(_VOUCHER_ROW_TEXT_JS)) for i in range(count)]
+
+    # 관람권 목록은 비동기로 그려져서, 체크박스가 먼저 생기고 번호 텍스트는 늦게 붙을 수 있다.
+    # 지정한 관람권이 모두 정확히 1개씩 매칭될 때까지 최대 VOUCHER_LIST_WAIT초 다시 읽는다.
+    count = 0
+    row_digits: list[str] = []
+    matches_by_no: dict[str, list[int]] = {}
+    waited = 0.0
+    while True:
+        count = await checkboxes.count()
+        row_digits = [re.sub(r"\D", "", await checkboxes.nth(i).evaluate(_VOUCHER_ROW_TEXT_JS)) for i in range(count)]
+        matches_by_no = {g: [i for i, d in enumerate(row_digits) if g in d] for g in giftc_nos}
+        if all(len(m) == 1 for m in matches_by_no.values()) or waited >= VOUCHER_LIST_WAIT:
+            break
+        await page.wait_for_timeout(300)
+        waited += 0.3
+    if waited:
+        print(f"[자동예매] 관람권 목록 로딩 대기 {waited:.1f}초", flush=True)
 
     targets: list[int] = []
     for giftc_no in giftc_nos:
-        matches = [i for i, digits in enumerate(row_digits) if giftc_no in digits]
+        matches = matches_by_no[giftc_no]
         if len(matches) != 1:
             await _save_debug_screenshot(page, "관람권 매칭 실패")
+            # 진단용: 각 행에서 읽힌 숫자 중 10자리 이상 묶음의 끝 4자리만 (전체 번호는 출력 안 함)
+            seen = [
+                ",".join("…" + m[-4:] for m in re.findall(r"\d{10,}", d)) or "(번호 없음)"
+                for d in row_digits
+            ]
             raise BookingError(
                 f"관람권 {giftc_no[:4]}…{giftc_no[-2:]} 을(를) 결제화면 목록에서 정확히 찾지 못함 "
-                f"(일치 {len(matches)}개 / 목록 {count}장) — 계정 관람권함에 등록됐는지 확인하세요"
+                f"(일치 {len(matches)}개 / 목록 {count}장, {waited:.1f}초 대기, 읽힌 행: {seen}) "
+                f"— 계정 관람권함에 등록됐는지 확인하세요"
             )
         targets.append(matches[0])
     if len(set(targets)) != len(targets):

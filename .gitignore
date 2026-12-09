@@ -15,3 +15,8 @@ __pycache__/
 *.pyo
 .venv/
 venv/
+
+# 메가박스 알람 (개인 설정/로그)
+megabox_config.json
+megabox_alarm.log
+kakao_token.json
