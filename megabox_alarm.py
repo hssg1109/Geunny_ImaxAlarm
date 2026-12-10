@@ -4,8 +4,11 @@
   - 시작하면 IMAX 알람(alarm.py)처럼 날짜 → 영화 → 날짜별 시간을 고른다 (megabox_config.json에 저장)
   - 취소표  : 고른 날짜·시간 회차의 명당 구역에 '연속 2석'이 새로 생기면 알림
   - 신규회차: 고른 날짜에 새 회차가 열리면 알림
-              · 시간을 '전체'로 둔 날짜 → 그 영화의 새 회차 전부
+              · 시간을 '전체'로 둔 날짜 → 시간대(예: 17:00-22:00)를 정했으면 그 안의 새 회차만, 안 정했으면 전부
+                (이 시간대는 그 날짜의 취소표 감시에도 똑같이 적용)
               · 시간을 골랐던 날짜 → "새로 열리는 회차도 감시"에서 정한 범위(17:00-22:00 / all)에 들 때만
+              · 저장된 설정으로 시작할 때 't' 를 누르면 날짜별 시간대만 바꿀 수 있다
+  - 알림 링크: 해당 회차의 메가박스 앱 좌석선택 화면 (Pushover 는 앱 스킴으로 바로, 카카오는 공식 앱 연결 주소로)
   - 신규회차로 알림 보낸 회차는 그 뒤로 취소표 감시 대상에도 들어간다
 
 실행:  py megabox_alarm.py
@@ -194,27 +197,34 @@ def is_movie(s: dict, cfg: dict) -> bool:
     return not cfg.get("movie_no") or s["movie_no"] == cfg["movie_no"]
 
 
+def _in_rule(s: dict, rule: dict | None) -> bool:
+    """신규회차 시간대 규칙: 없음/all → 전부, range → start~end (25:30 같은 심야 표기도 문자열 비교로 맞음)"""
+    if not rule or rule.get("mode") == "all":
+        return True
+    return rule.get("start", "00:00") <= s["start"] <= rule.get("end", "99:99")
+
+
 def is_watched_time(s: dict, cfg: dict) -> bool:
-    """취소표 감시 대상: 고른 날짜 + 고른 시간(빈 목록이면 전체)"""
+    """취소표 감시 대상: 고른 날짜 + 고른 시간. 시간 '전체' 날짜는 시간대를 정했으면 그 안만."""
     if s["date"] not in cfg["watch_dates"] or not is_movie(s, cfg):
         return False
     times = (cfg.get("watch_times") or {}).get(s["date"]) or []
-    return not times or s["start"] in times
+    if times:
+        return s["start"] in times
+    return _in_rule(s, (cfg.get("watch_new_sessions") or {}).get(s["date"]))
 
 
 def is_wanted_new(s: dict, cfg: dict) -> bool:
-    """신규회차 알림 대상: 시간 전체인 날짜면 모두, 시간을 골랐던 날짜면 신규회차 규칙에 맞을 때만"""
+    """신규회차 알림 대상
+    · 시간 '전체' 날짜 → 시간대를 정했으면 그 안, 안 정했으면 전부
+    · 시간을 골랐던 날짜 → '새 회차도 감시'에서 정한 시간대에 들 때만 (안 정했으면 알림 없음)"""
     if s["date"] not in cfg["watch_dates"] or not is_movie(s, cfg):
         return False
     times = (cfg.get("watch_times") or {}).get(s["date"]) or []
-    if not times:
-        return True
     rule = (cfg.get("watch_new_sessions") or {}).get(s["date"])
-    if not rule:
+    if times and not rule:
         return False
-    if rule.get("mode") == "all":
-        return True
-    return rule.get("start", "00:00") <= s["start"] <= rule.get("end", "99:99")
+    return _in_rule(s, rule)
 
 
 # ── 알림 ─────────────────────────────────────────────────────────────────────
@@ -262,15 +272,73 @@ def describe_watch(cfg: dict) -> list[str]:
     lines = []
     for d in cfg["watch_dates"]:
         times = (cfg.get("watch_times") or {}).get(d) or []
-        line = f"{d} {day_label(d)}: {', '.join(times) if times else '전체'}"
         rule = (cfg.get("watch_new_sessions") or {}).get(d)
-        if times and rule:
-            line += "  (+신규회차: " + ("전체" if rule.get("mode") == "all" else f"{rule['start']}~{rule['end']}") + ")"
+        rng = None if not rule else ("전체" if rule.get("mode") == "all" else f"{rule['start']}~{rule['end']}")
+        if times:
+            line = f"{d} {day_label(d)}: {', '.join(times)}" + (f"  (+신규회차: {rng})" if rng else "")
+        else:
+            line = f"{d} {day_label(d)}: " + (f"{rng} 시간대 (신규회차·취소표)" if rng and rng != "전체" else "전체")
         lines.append(line)
     return lines
 
 
 # ── 대화형 설정 (alarm.py interactive_setup 과 같은 흐름) ─────────────────────
+
+def parse_time_range(raw: str) -> dict | None:
+    """'17:00-22:00', '17-22', '9:30~23' → {"mode":"range","start":"17:00","end":"22:00"}, 'all' → {"mode":"all"}"""
+    raw = raw.strip().lower().replace(" ", "").replace("~", "-")
+    if raw in ("all", "전체"):
+        return {"mode": "all"}
+    mt = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?-(\d{1,2})(?::(\d{2}))?", raw)
+    if not mt:
+        return None
+    start = f"{int(mt.group(1)):02d}:{mt.group(2) or '00'}"
+    end = f"{int(mt.group(3)):02d}:{mt.group(4) or '00'}"
+    if start > end:
+        return None
+    return {"mode": "range", "start": start, "end": end}
+
+
+def ask_time_range(date: str, prompt: str, allow_none: bool = False) -> dict | None:
+    """시간대 입력. Enter → allow_none 이면 None(안 함), 아니면 전체."""
+    while True:
+        raw = input(f"  [{date}] {prompt}: ").strip()
+        if not raw:
+            return None if allow_none else {"mode": "all"}
+        rule = parse_time_range(raw)
+        if rule:
+            return rule
+        print("  형식 예: 17:00-22:00, 17-22, all (심야는 25:30 처럼 24 넘는 시각으로)")
+
+
+def edit_time_ranges(cfg: dict) -> dict:
+    """저장된 설정은 그대로 두고 날짜별 신규회차 시간대만 다시 정한다."""
+    watch_new = dict(cfg.get("watch_new_sessions") or {})
+    print("\n  날짜별 신규회차 알림 시간대 (Enter = 지금 값 유지, '-' = 지우기)")
+    for d in cfg["watch_dates"]:
+        times = (cfg.get("watch_times") or {}).get(d) or []
+        cur = watch_new.get(d)
+        cur_txt = ("없음" if times else "전체") if not cur else ("전체" if cur.get("mode") == "all" else f"{cur['start']}-{cur['end']}")
+        what = f"고른 시간 {', '.join(times)} 외 새 회차" if times else "새 회차·취소표 감시 시간대"
+        while True:
+            raw = input(f"  [{d} {day_label(d)}] {what} (현재: {cur_txt}): ").strip()
+            if not raw:
+                break
+            if raw == "-":
+                watch_new.pop(d, None)
+                break
+            rule = parse_time_range(raw)
+            if rule:
+                watch_new[d] = rule
+                break
+            print("  형식 예: 17:00-22:00, 17-22, all, - (지우기)")
+    cfg["watch_new_sessions"] = watch_new
+    save_config(cfg)
+    print("\n  변경 후 설정:")
+    for line in describe_watch(cfg):
+        print("    " + line)
+    return cfg
+
 
 async def interactive_setup(client: AsyncSession, cfg: dict) -> dict:
     brch = cfg["brch_name"]
@@ -282,8 +350,11 @@ async def interactive_setup(client: AsyncSession, cfg: dict) -> dict:
         print(f"\n  저장된 설정: {cfg.get('movie_name') or '전체 영화'}")
         for line in describe_watch(cfg):
             print("    " + line)
-        if input("\n  이 설정 그대로 시작할까요? (Y/n): ").strip().lower() in ("", "y", "yes"):
+        ans = input("\n  이 설정 그대로 시작할까요? (Y / n: 처음부터 / t: 신규회차 시간대만 변경): ").strip().lower()
+        if ans in ("", "y", "yes"):
             return cfg
+        if ans == "t":
+            return edit_time_ranges(cfg)
 
     # ── [1] 날짜 ──
     today = datetime.now().strftime("%Y%m%d")
@@ -353,22 +424,19 @@ async def interactive_setup(client: AsyncSession, cfg: dict) -> dict:
     watch_new: dict[str, dict] = {}
 
     def ask_new_rule(date: str, prompt: str) -> None:
-        raw_new = input(f"  [{date}] {prompt} (범위: 17:00-22:00 / 전체: all / 안 함: Enter): ").strip()
-        if raw_new.lower() == "all":
-            watch_new[date] = {"mode": "all"}
-        elif raw_new:
-            mt = re.fullmatch(r"(\d{2}:\d{2})-(\d{2}:\d{2})", raw_new)
-            if mt:
-                watch_new[date] = {"mode": "range", "start": mt.group(1), "end": mt.group(2)}
-            else:
-                print("  형식이 맞지 않아 무시합니다 (예: 17:00-22:00, all)")
+        rule = ask_time_range(date, prompt + " (범위: 17:00-22:00 / 전체: all / 안 함: Enter)", allow_none=True)
+        if rule:
+            watch_new[date] = rule
 
     print(f"\n[ 3 ] {cfg['movie_name'] or '전체 영화'} — 날짜별 상영 시간 선택")
     for d in dates:
         sess = [s for s in by_date[d] if is_movie(s, cfg)]
         if not sess:
-            print(f"\n  [{d} {day_label(d)}] 아직 회차 없음 → 새로 열리는 회차 전부 알림")
+            print(f"\n  [{d} {day_label(d)}] 아직 회차 없음 → 새로 열리는 회차 알림")
             watch_times[d] = []
+            rule = ask_time_range(d, "알림 받을 시간대 (범위: 17:00-22:00 / 전체: Enter)")
+            if rule and rule.get("mode") == "range":
+                watch_new[d] = rule
             continue
         print(f"\n  [{d} {day_label(d)}] 상영 시간:")
         for i, s in enumerate(sess, 1):
@@ -384,6 +452,10 @@ async def interactive_setup(client: AsyncSession, cfg: dict) -> dict:
         watch_times[d] = picked
         if picked:
             ask_new_rule(d, "위 시간 외에 새로 열리는 회차도 감시할까요?")
+        else:
+            rule = ask_time_range(d, "전체 중 감시할 시간대 (범위: 17:00-22:00 / 전체: Enter)")
+            if rule and rule.get("mode") == "range":
+                watch_new[d] = rule
 
     cfg["watch_dates"] = dates
     cfg["watch_times"] = watch_times

@@ -15,8 +15,10 @@
 """
 
 import asyncio
+import html
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -62,6 +64,16 @@ def enabled_channels() -> list[str]:
 
 def _link_title(url: str) -> str:
     return "좌석 선택하기" if "/booking/seat" in url else "예매 페이지"
+
+
+# 메가박스 공식 앱 연결 주소(https://m.megabox.co.kr/re/WebApp/<경로>)는 브라우저를 한 번 거쳐 앱을 연다.
+# 앱 스킴(megaboxapp:///<경로>)을 바로 받을 수 있는 채널(Pushover)은 스킴으로 보내 앱이 곧장 열리게 한다.
+_MEGABOX_REDIRECT = re.compile(r"^https://m\.megabox\.co\.kr/re/(?:WebApp|AppOnly)(/.*)$")
+
+
+def app_scheme_url(url: str) -> str:
+    m = _MEGABOX_REDIRECT.match(url or "")
+    return f"megaboxapp://{m.group(1)}" if m else url
 
 
 # ── 카카오톡 나에게 보내기 ────────────────────────────────────────────────────
@@ -130,9 +142,15 @@ async def send_kakao(s: AsyncSession, title: str, body: str, url: str) -> None:
 # ── Pushover / ntfy / Discord ───────────────────────────────────────────────
 
 async def send_pushover(s: AsyncSession, title: str, body: str, url: str, urgent: bool) -> None:
+    # 링크 버튼 = 앱 스킴(앱 바로 열림), 본문 끝 '웹으로 열기' = https 주소(앱이 안 열릴 때 대비)
+    app_url = app_scheme_url(url)
+    message = html.escape(body[:900])
+    if url and app_url != url:
+        message += f'\n<a href="{html.escape(url)}">웹으로 열기</a>'
     r = await s.post("https://api.pushover.net/1/messages.json", data={
-        "token": PUSHOVER_TOKEN, "user": PUSHOVER_USER, "title": title[:250], "message": body[:1024],
-        "url": url, "url_title": _link_title(url), "priority": "1" if urgent else "0",
+        "token": PUSHOVER_TOKEN, "user": PUSHOVER_USER, "title": title[:250], "message": message,
+        "html": "1", "url": app_url, "url_title": _link_title(url) + (" (앱)" if app_url != url else ""),
+        "priority": "1" if urgent else "0",
     }, timeout=10)
     if r.status_code != 200:
         raise RuntimeError(f"HTTP {r.status_code} {r.text[:150]}")
