@@ -132,6 +132,9 @@ def save_config(cfg: dict) -> None:
     CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+_BG_TASKS: set = set()   # 결과를 기다리지 않는 알림 태스크 (GC로 사라지지 않게 참조 유지)
+
+
 def log_auto_book(event: str, session: dict, cfg: dict, detail: str) -> None:
     """명당 감지/자동예매 결과를 auto_book.log에 한 줄씩 남긴다 (콘솔 로그와 별도로 영구 보관)."""
     line = (
@@ -867,10 +870,21 @@ async def process_sessions(sessions: list, client: AsyncSession, cfg: dict) -> N
             # searchIfSeatData를 또 조회하는 왕복을 없앤다 — 감지~좌석선점 사이 인터벌 최소화.
             row, a, b = target_pair
             target_seats = [current.get((row, a)), current.get((row, b))]
+
+            def _on_not_ready(title=toast_title, body=toast_body, text=msg):
+                # 예매 오픈 전(10091)이면 자동예매가 최대 몇 분 재시도하므로, 결과를 기다리지 않고 바로 알린다.
+                wait_note = "⏳ 예매 오픈 대기 중 — 자동예매가 계속 재시도합니다"
+                log_auto_book("예매대기", s, cfg, "좌석선점 10091(예매 서비스 준비 중) → 열릴 때까지 재시도 시작")
+                task = asyncio.create_task(notify(
+                    f"{text}\n\n{wait_note}", toast_title=title, toast_body=f"{body}\n{wait_note}"))
+                _BG_TASKS.add(task)
+                task.add_done_callback(_BG_TASKS.discard)
+
             booked, outcome = await try_auto_book(
                 s, cfg, target_pair,
                 row_priority=row_priority, center_seats=center_seats,
                 seats=target_seats if all(target_seats) else None,
+                on_not_ready=_on_not_ready,
             )
             if not booked:
                 toast_body += f"\n⚠️ 자동예매: {outcome[:80]}"
@@ -915,6 +929,7 @@ async def try_auto_book(
     row_priority: list[str] | None = None,
     center_seats: list[int] | None = None,
     seats: list[dict] | None = None,
+    on_not_ready=None,
 ) -> tuple[dict | None, str]:
     """
     2연석 감지 시 browser_booking.py(Playwright)로 자동예매 시도. 반환: (예매결과 또는 None, 결과 설명).
@@ -938,6 +953,7 @@ async def try_auto_book(
             session["date"], session["scns_no"], str(session["session_id"]),
             cfg.get("mov_no", ""), cfg, pair,
             row_priority=row_priority, center_seats=center_seats, seats=seats,
+            on_not_ready=on_not_ready,
         )
     except Exception as e:
         outcome = f"실패 — {type(e).__name__}: {e}"

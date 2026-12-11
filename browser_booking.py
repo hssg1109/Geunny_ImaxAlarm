@@ -64,6 +64,10 @@ AUTH_PROBE_PATH     = "/api/v1/common/bznsCom/user/searchSubHeaderCnt"
 LOGIN_WAIT_SECONDS  = 600
 TOKEN_COOKIE_DAYS   = 30
 VOUCHER_LIST_WAIT   = 5.0   # 결제화면 관람권 목록이 다 그려질 때까지 기다리는 최대 시간(초)
+# 신규회차가 목록에 뜬 직후엔 좌석선점이 422 "현재 예매 서비스를 준비하고 있습니다.(10091)"로 거부된다.
+# 이때는 예매가 열릴 때까지 같은 좌석으로 계속 다시 선점 시도한다.
+HOLD_NOT_READY_WAIT     = 180.0   # 최대 대기(초)
+HOLD_NOT_READY_INTERVAL = 2.0     # 재시도 간격(초)
 
 # ── 예열된 브라우저 (매 시도마다 새로 띄우지 않고 재사용) ────────────────────────
 # REFERER_SEAT_SELECT("/cnm/selectVisitorCnt")는 특정 회차에 묶인 URL이 아니라
@@ -335,7 +339,9 @@ def _check_pw_ok(result: dict, label: str) -> dict:
     return body
 
 
-async def pw_hold_seats(page: Page, date: str, scns_no: str, scn_sseq: str, seats: list[dict]) -> dict:
+async def pw_hold_seats(page: Page, date: str, scns_no: str, scn_sseq: str, seats: list[dict],
+                        on_not_ready=None) -> dict:
+    """on_not_ready: 처음 10091(예매 준비 중)을 받았을 때 한 번 부르는 함수 (알람 쪽 즉시 알림용)"""
     body = {
         "coCd": CO_CD, "custNo": CUST_NO, "siteNo": SITE_NO, "rtctlScopCd": RTCTL_SCOP_CD,
         "scnYmd": date, "scnsNo": scns_no, "scnSseq": scn_sseq,
@@ -350,8 +356,36 @@ async def pw_hold_seats(page: Page, date: str, scns_no: str, scn_sseq: str, seat
             for s in seats
         ],
     }
-    result = await pw_fetch(page, "POST", SITE_BASE + PRMP_PATH, body)
-    return _check_pw_ok(result, "좌석선점")
+    started = time.monotonic()
+    tries = 0
+    while True:
+        result = await pw_fetch(page, "POST", SITE_BASE + PRMP_PATH, body)
+        tries += 1
+        if not _is_booking_not_ready(result):
+            if tries > 1:
+                print(f"[자동예매] 예매 오픈 확인 — 선점 재시도 {tries}번째 ({time.monotonic() - started:.1f}초)", flush=True)
+            return _check_pw_ok(result, "좌석선점")
+        waited = time.monotonic() - started
+        if waited >= HOLD_NOT_READY_WAIT:
+            raise BookingError(
+                f"좌석선점 HTTP {result.get('status')}: 예매 서비스 준비 중(10091)이 "
+                f"{waited:.0f}초 동안 계속됨 ({tries}회 시도) — {result.get('text', '')[:200]}"
+            )
+        if tries == 1 and on_not_ready:
+            try:
+                on_not_ready()
+            except Exception as e:
+                print(f"[자동예매] 대기 알림 실패(무시): {e}", flush=True)
+        if tries == 1 or tries % 10 == 0:
+            print(f"[자동예매] 예매 서비스 준비 중(10091) — {HOLD_NOT_READY_INTERVAL:.0f}초 간격 재시도 "
+                  f"({waited:.0f}/{HOLD_NOT_READY_WAIT:.0f}초, {tries}회)", flush=True)
+        await asyncio.sleep(HOLD_NOT_READY_INTERVAL)
+
+
+def _is_booking_not_ready(result: dict) -> bool:
+    """신규회차 직후 '현재 예매 서비스를 준비하고 있습니다. (10091)' 응답인지"""
+    text = result.get("text") or ""
+    return result.get("status") != 200 and ("(10091)" in text or "예매 서비스를 준비" in text)
 
 
 async def pw_cancel_hold(page: Page, mov_atkt_no: str, seats: list[dict]) -> dict | None:
@@ -858,6 +892,7 @@ async def auto_book(
     row_priority: list[str] | None = None,
     center_seats: list[int] | None = None,
     seats: list[dict] | None = None,
+    on_not_ready=None,
 ) -> dict | None:
     """
     2연석 선점 → 관람권 적용 → 최종확정. 브라우저는 예열된 걸 재사용(매번 새로 안 띄움),
@@ -895,7 +930,7 @@ async def auto_book(
 
     mov_atkt_no = ""
     try:
-        hold_result = await pw_hold_seats(page, date, scns_no, scn_sseq, seats)
+        hold_result = await pw_hold_seats(page, date, scns_no, scn_sseq, seats, on_not_ready=on_not_ready)
         _mark("좌석선점 완료")
         data = hold_result.get("data", {})
         mov_atkt_no = data.get("movAtktNo", "")

@@ -22,7 +22,7 @@ SEAT_PATH    = "/cnm/atkt/searchIfSeatData"
 
 ACCESS_TOKEN = os.getenv("ACCESS_TOKEN", "")
 CGV_COOKIES  = os.getenv("CGV_COOKIES", "")
-CUST_NO      = os.getenv("CUST_NO", "286863252")  # 캡처된 요청의 custNo
+CUST_NO      = os.getenv("CUST_NO", "")
 
 
 def make_signature(path: str, body: str, timestamp: str) -> str:
